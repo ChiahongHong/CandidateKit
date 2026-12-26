@@ -29,19 +29,17 @@ final class CandidateInteractionTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        let candidate = Candidate(displayString: "Candidate")
+        let size = NSSize(width: 100, height: defaultMetrics.itemHeight)
         let view = CandidateItemView(
-            frame: NSRect(x: 0, y: 0, width: 100, height: defaultMetrics.itemHeight),
-            candidate: Candidate(displayString: "Candidate"),
             candidateIndex: 4,
-            indexText: "1",
-            showsIndexText: true,
-            selected: false,
-            selectionColors: .system,
-            metrics: defaultMetrics,
-            reservesIndexSlot: true,
-            showsDetail: false,
-            alignedCandidateWidth: nil
-        )
+            content: CandidateItemContent(
+                candidate: candidate.displayString, index: "1",
+                rects: defaultMetrics.textRects(
+                    for: candidate, in: size, showsIndexColumn: true, showsDetail: false,
+                    candidateColumnWidth: defaultMetrics.candidateWidth(of: candidate)),
+                style: defaultMetrics.itemStyle))
+        view.frame = NSRect(origin: .zero, size: size)
         window.contentView?.addSubview(view)
         var selectedIndexes: [Int] = []
         var confirmedIndexes: [Int] = []
@@ -56,11 +54,10 @@ final class CandidateInteractionTests: XCTestCase {
     }
 
     func testFrameTransitionSuppressesCandidateActions() throws {
-        let controller = CandidateController(
+        let controller = CandidateController.showing(
+            uniformCandidates(20),
             configuration: CandidateConfiguration(orientation: .vertical, animationDuration: 10))
-        controller.replaceCandidates(uniformCandidates(20), initialSelectedIndex: 0)
-        controller.visible = true
-        defer { controller.visible = false }
+        defer { controller.hide() }
         var confirmations: [Int] = []
         controller.onConfirmation = { index, _ in confirmations.append(index) }
 
@@ -70,7 +67,7 @@ final class CandidateInteractionTests: XCTestCase {
         view.onSelect?(1)
         view.onConfirm?(1)
 
-        XCTAssertEqual(controller.selectionIndex, 0)
+        XCTAssertEqual(controller.state.selection, 0)
         XCTAssertTrue(confirmations.isEmpty)
     }
 
@@ -78,9 +75,8 @@ final class CandidateInteractionTests: XCTestCase {
         var configuration = CandidateConfiguration.default
         configuration.orientation = .vertical
         configuration.allowsExpansion = false
-        let controller = CandidateController(configuration: configuration)
-        controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 3)
-        controller.visible = true
+        let controller = CandidateController.showing(
+            uniformCandidates(30), selecting: 3, configuration: configuration)
         var confirmedIndex: Int?
         controller.onConfirmation = { index, _ in confirmedIndex = index }
         var observedViewport: (index: Int, minY: CGFloat, anchor: Int)?
@@ -88,7 +84,7 @@ final class CandidateInteractionTests: XCTestCase {
             guard let controller else { return }
             observedViewport = (
                 index, controller.scrollView.contentView.bounds.minY,
-                controller.verticalNumberingAnchor
+                controller.state.numbering.range.lowerBound
             )
         }
 
@@ -98,51 +94,56 @@ final class CandidateInteractionTests: XCTestCase {
         XCTAssertEqual(observedViewport?.minY, 9 * 29)
         XCTAssertEqual(observedViewport?.anchor, 9)
         controller.onSelectionChange = nil
-        XCTAssertEqual(controller.verticalNumberingAnchor, 9)
-        XCTAssertEqual(controller.selectionIndex, 12)
+        XCTAssertEqual(controller.state.numbering.range.lowerBound, 9)
+        XCTAssertEqual(controller.state.selection, 12)
         XCTAssertEqual(controller.scrollView.contentView.bounds.minY, 9 * 29)
         XCTAssertEqual(controller.candidateIndexAtKeyLabelIndex(0), 9)
         XCTAssertTrue(controller.commitCandidate(matchingIndexLabel: "3"))
         XCTAssertEqual(confirmedIndex, 11)
 
-        controller.scrollVertical(toAnchor: 5)
+        scroll(controller, toRow: 5)
         controller.selectedCandidateIndex = 8
         XCTAssertTrue(controller.navigate(.pageUp))
-        XCTAssertEqual(controller.verticalNumberingAnchor, 0)
-        XCTAssertEqual(controller.selectionIndex, 0)
-        controller.visible = false
+        XCTAssertEqual(controller.state.numbering.range.lowerBound, 0)
+        XCTAssertEqual(controller.state.selection, 0)
+        controller.hide()
     }
 
     func testVerticalDynamicNumberingThresholdAndBottomClamp() throws {
         var configuration = CandidateConfiguration.default
         configuration.orientation = .vertical
         configuration.allowsExpansion = false
-        let controller = CandidateController(configuration: configuration)
-        controller.replaceCandidates(uniformCandidates(20), initialSelectedIndex: 0)
-        controller.visible = true
+        let controller = CandidateController.showing(
+            uniformCandidates(20), selecting: 0, configuration: configuration)
 
         controller.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 14))
         controller.scrollBoundsDidChange()
-        XCTAssertEqual(controller.verticalNumberingAnchor, 0)
+        XCTAssertEqual(controller.state.numbering.range.lowerBound, 0)
 
         controller.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 15))
         controller.scrollBoundsDidChange()
-        XCTAssertEqual(controller.verticalNumberingAnchor, 1)
+        XCTAssertEqual(controller.state.numbering.range.lowerBound, 1)
         XCTAssertEqual(controller.candidateIndexAtKeyLabelIndex(0), 1)
         var confirmedIndex: Int?
         controller.onConfirmation = { index, _ in confirmedIndex = index }
         XCTAssertTrue(controller.commitCandidate(matchingIndexLabel: "1"))
         XCTAssertEqual(confirmedIndex, 1)
 
-        controller.scrollVertical(toAnchor: 18)
-        let finalItem = try XCTUnwrap(controller.currentLayout.item(for: 19))
+        scroll(controller, toRow: 18)
+        let finalItem = try XCTUnwrap(controller.state.layout.item(for: 19))
         XCTAssertEqual(controller.scrollView.contentView.bounds.maxY, finalItem.frame.maxY)
-        XCTAssertEqual(controller.verticalNumberingAnchor, 11)
+        XCTAssertEqual(controller.state.numbering.range.lowerBound, 11)
 
         controller.scrollView.contentView.scroll(to: .zero)
         controller.scrollBoundsDidChange()
-        XCTAssertEqual(controller.verticalNumberingAnchor, 0)
-        controller.visible = false
+        XCTAssertEqual(controller.state.numbering.range.lowerBound, 0)
+        controller.hide()
+    }
+
+    private func scroll(_ controller: CandidateController, toRow row: Int) {
+        let origin = NSPoint(x: 0, y: CGFloat(row) * controller.state.metrics.rowPitch)
+        controller.scrollView.contentView.scroll(
+            to: controller.state.layout.clampedScrollOrigin(origin))
     }
 
     private var defaultMetrics: CandidateMetrics {

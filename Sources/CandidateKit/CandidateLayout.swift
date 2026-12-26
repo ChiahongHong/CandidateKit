@@ -39,13 +39,17 @@ internal enum CandidatePanelKind {
     }
 }
 
+/// Where an item draws its texts, in the item's own coordinates.
+internal struct CandidateTextRects: Equatable {
+    var index: NSRect?
+    var candidate: NSRect
+    var detail: NSRect?
+}
+
 internal struct CandidateLayoutItem: Equatable {
     var candidateIndex: Int
     var frame: NSRect
-    var indexText: String
-    var showsIndexText: Bool
-    var showsDetail: Bool
-    var alignedCandidateWidth: CGFloat?
+    var textRects: CandidateTextRects
 }
 
 internal struct CandidateLayoutGroup {
@@ -114,8 +118,67 @@ internal struct CandidatePanelLayout {
         cornerRadius: CandidateStyle.Decoration.defaultCornerRadius
     )
 
+    // Items hold consecutive candidates, so the first one tells where each of them is.
     func item(for candidateIndex: Int) -> CandidateLayoutItem? {
-        items.first { $0.candidateIndex == candidateIndex }
+        guard let first = items.first?.candidateIndex else { return nil }
+        let position = candidateIndex - first
+        return items.indices.contains(position) ? items[position] : nil
+    }
+
+    func clampedScrollOrigin(_ origin: NSPoint) -> NSPoint {
+        let maximumY = max(0, documentSize.height - viewportSize.height)
+        let maximumX = max(0, documentSize.width - viewportSize.width)
+        return NSPoint(x: min(max(origin.x, 0), maximumX), y: min(max(origin.y, 0), maximumY))
+    }
+
+    /// The scroll origin that brings a candidate into view, or nil if it is in view already.
+    func scrollOrigin(revealing candidateIndex: Int, in visible: NSRect) -> NSPoint? {
+        guard hasVerticalScroller || hasHorizontalScroller,
+            let frame = item(for: candidateIndex)?.frame
+        else {
+            return nil
+        }
+        let horizontal = hasHorizontalScroller
+        let viewport = horizontal ? visible.minX...visible.maxX : visible.minY...visible.maxY
+        let item = horizontal ? frame.minX...frame.maxX : frame.minY...frame.maxY
+        let target: CGFloat
+        if item.lowerBound < viewport.lowerBound {
+            target = item.lowerBound
+        } else if item.upperBound > viewport.upperBound {
+            target = item.upperBound - (viewport.upperBound - viewport.lowerBound)
+        } else {
+            return nil
+        }
+        return clampedScrollOrigin(
+            horizontal ? NSPoint(x: target, y: 0) : NSPoint(x: 0, y: target))
+    }
+}
+
+/// The title row above the candidates. Without a title it takes no space.
+@MainActor
+internal struct CandidateHeader {
+    let title: String
+    let font: NSFont
+    let padding: CGFloat
+    let height: CGFloat
+    let minimumWidth: CGFloat
+
+    init(title: String, metrics: CandidateMetrics) {
+        self.title = title
+        font = .systemFont(ofSize: metrics.scaledAuxiliary(CandidateStyle.Typography.titleSize))
+        padding = metrics.scaledAuxiliary(CandidateStyle.Spacing.titlePadding)
+        guard !title.isEmpty else {
+            height = 0
+            minimumWidth = 0
+            return
+        }
+        let label = NSTextField(labelWithString: title)
+        label.lineBreakMode = .byTruncatingTail
+        label.font = font
+        height = ceil(label.intrinsicContentSize.height) + padding
+        // The cell includes text drawing insets that intrinsicContentSize can omit.
+        minimumWidth =
+            ceil(label.cell?.cellSize.width ?? label.intrinsicContentSize.width) + padding * 2
     }
 }
 
@@ -184,18 +247,68 @@ internal struct CandidateMetrics {
         ceil(fixedWidth(showsIndexColumn: showsIndexColumn) + candidateFont.pointSize)
     }
 
+    // A candidate takes at least one em, so narrow characters keep the slot of a full-width one.
+    func candidateWidth(of candidate: Candidate) -> CGFloat {
+        max(ceil(width(of: candidate.displayString, font: candidateFont)), candidateFont.pointSize)
+    }
+
+    func detailWidth(of candidate: Candidate) -> CGFloat {
+        keyLabelDetailWidth ?? candidate.detail.map { ceil(width(of: $0, font: detailFont)) } ?? 0
+    }
+
     func intrinsicWidth(for candidate: Candidate, showsIndexColumn: Bool) -> CGFloat {
-        let candidateWidth = max(
-            ceil(width(of: candidate.displayString, font: candidateFont)),
-            candidateFont.pointSize
-        )
-        let detailWidth =
-            keyLabelDetailWidth ?? candidate.detail.map { ceil(width(of: $0, font: detailFont)) }
-            ?? 0
+        let detailWidth = detailWidth(of: candidate)
         let detailGap = detailWidth > 0 ? candidateDetailGap : 0
         return ceil(
-            fixedWidth(showsIndexColumn: showsIndexColumn) + candidateWidth + detailGap
-                + detailWidth)
+            fixedWidth(showsIndexColumn: showsIndexColumn) + candidateWidth(of: candidate)
+                + detailGap + detailWidth)
+    }
+
+    // Splits an item of the given size among its texts. `candidateColumnWidth` is the width the
+    // layout reserved for the candidate, which is where the gap before the detail starts.
+    func textRects(
+        for candidate: Candidate,
+        in size: NSSize,
+        showsIndexColumn: Bool,
+        showsDetail: Bool,
+        candidateColumnWidth: CGFloat
+    ) -> CandidateTextRects {
+        func rect(x: CGFloat, width: CGFloat) -> NSRect {
+            NSRect(x: x, y: 0, width: width, height: size.height)
+        }
+        let index = showsIndexColumn ? rect(x: leadingPadding, width: indexSlotWidth) : nil
+        var x = index.map { $0.maxX + indexCandidateGap } ?? trailingPadding
+        let availableWidth = max(0, size.width - x - trailingPadding)
+        var candidateWidth = availableWidth
+        var detail: NSRect?
+        if showsDetail {
+            let detailWidth = detailWidth(of: candidate)
+            // The layout only reserves a short detail's own width, so reserve no more here.
+            let reservedDetailWidth = min(
+                detailWidth, CandidateStyle.Layout.minimumDetailEm * candidateFont.pointSize)
+            candidateWidth = min(
+                candidateColumnWidth,
+                max(0, availableWidth - candidateDetailGap - reservedDetailWidth)
+            )
+            let detailX = x + candidateWidth + candidateDetailGap
+            detail = rect(
+                x: detailX,
+                width: min(detailWidth, max(0, size.width - detailX - trailingPadding)))
+        }
+        // The system font draws lone CJK punctuation at half width, so center it by hand.
+        if candidate.displayString.count == 1 {
+            let fullWidth = width(of: "永", font: candidateFont)
+            let width = width(of: candidate.displayString, font: candidateFont)
+            x += max(0, (fullWidth - width) / 2)
+        }
+        return CandidateTextRects(
+            index: index, candidate: rect(x: x, width: candidateWidth), detail: detail)
+    }
+
+    var itemStyle: CandidateItemStyle {
+        CandidateItemStyle(
+            candidateFont: candidateFont, indexFont: indexFont, detailFont: detailFont,
+            cornerRadius: cornerRadius)
     }
 
     func width(of string: String, font: NSFont) -> CGFloat {
@@ -217,14 +330,12 @@ internal struct CandidateMetrics {
 internal enum HorizontalCandidateLayoutEngine {
     static func pages(
         candidates: [Candidate],
-        keyLabels: [CandidateKeyLabel],
         configuration: CandidateConfiguration,
         metrics: CandidateMetrics,
         maximumWidth: CGFloat = .greatestFiniteMagnitude
     ) -> [CandidateLayoutGroup] {
         let pageWidth = max(1, floor(maximumWidth))
-        let labelsEnabled = !keyLabels.isEmpty
-        let showsIndex = configuration.showsIndexColumn(for: keyLabels)
+        let showsIndex = configuration.keys.display == .leading
         var pages: [CandidateLayoutGroup] = []
         var pageItems: [CandidateLayoutItem] = []
         var x: CGFloat = 0
@@ -234,21 +345,23 @@ internal enum HorizontalCandidateLayoutEngine {
                 metrics.intrinsicWidth(for: candidate, showsIndexColumn: showsIndex),
                 pageWidth
             )
-            let exceedsCount = pageItems.count >= configuration.pageSize
+            let exceedsCount = pageItems.count >= configuration.keys.pageSize
             let exceedsWidth = !pageItems.isEmpty && x + width > pageWidth
             if exceedsCount || exceedsWidth {
                 pages.append(CandidateLayoutGroup(items: pageItems))
                 pageItems = []
                 x = 0
             }
+            let frame = NSRect(x: x, y: 0, width: width, height: metrics.itemHeight)
             pageItems.append(
                 CandidateLayoutItem(
                     candidateIndex: index,
-                    frame: NSRect(x: x, y: 0, width: width, height: metrics.itemHeight),
-                    indexText: "",
-                    showsIndexText: labelsEnabled,
-                    showsDetail: configuration.showsKeyLabelsAsDetails || candidate.detail != nil,
-                    alignedCandidateWidth: nil
+                    frame: frame,
+                    textRects: metrics.textRects(
+                        for: candidate, in: frame.size, showsIndexColumn: showsIndex,
+                        showsDetail: configuration.keys.display == .shifted
+                            || candidate.detail != nil,
+                        candidateColumnWidth: metrics.candidateWidth(of: candidate))
                 )
             )
             x += width
@@ -262,17 +375,12 @@ internal enum HorizontalCandidateLayoutEngine {
     static func layout(
         pages: [CandidateLayoutGroup],
         pageIndex: Int,
-        keyLabels: [CandidateKeyLabel],
         metrics: CandidateMetrics
     ) -> CandidatePanelLayout {
         guard pages.indices.contains(pageIndex) else {
             return .empty
         }
-        var page = pages[pageIndex]
-        for index in page.items.indices {
-            page.items[index].indexText =
-                keyLabels.indices.contains(index) ? keyLabels[index].displayedText : ""
-        }
+        let page = pages[pageIndex]
         let windowSize = NSSize(
             width: page.items.last?.frame.maxX ?? 0,
             height: metrics.itemHeight
@@ -292,21 +400,18 @@ internal enum HorizontalCandidateLayoutEngine {
 @MainActor
 internal enum VerticalCandidateLayoutEngine {
     // Shrinks the page so that whole rows fit in the available height.
-    private static func configurationFittingHeight(
-        _ configuration: CandidateConfiguration,
+    private static func pageSize(
+        for configuration: CandidateConfiguration,
         metrics: CandidateMetrics,
         availableHeight: CGFloat
-    ) -> CandidateConfiguration {
+    ) -> Int {
         let rowCapacity = floor(
             (max(0, availableHeight) + CandidateStyle.Decoration.separator) / metrics.rowPitch)
-        var result = configuration
-        result.pageSize = max(1, Int(min(CGFloat(configuration.pageSize), rowCapacity)))
-        return result
+        return max(1, Int(min(CGFloat(configuration.keys.pageSize), rowCapacity)))
     }
 
     static func expandableLayout(
         candidates: [Candidate],
-        keyLabels: [CandidateKeyLabel],
         configuration: CandidateConfiguration,
         metrics: CandidateMetrics,
         selectedIndex: Int,
@@ -315,11 +420,11 @@ internal enum VerticalCandidateLayoutEngine {
         maximumWidth: CGFloat = .greatestFiniteMagnitude,
         maximumHeight: CGFloat = .greatestFiniteMagnitude
     ) -> CandidatePanelLayout {
-        var fitted = configurationFittingHeight(
-            configuration, metrics: metrics, availableHeight: maximumHeight)
+        var pageSize = pageSize(
+            for: configuration, metrics: metrics, availableHeight: maximumHeight)
         func columns(expanded: Bool) -> CandidatePanelLayout {
             columnLayout(
-                candidates: candidates, keyLabels: keyLabels, configuration: fitted,
+                candidates: candidates, configuration: configuration, pageSize: pageSize,
                 metrics: metrics, selectedIndex: selectedIndex, expanded: expanded,
                 scrollerStyle: scrollerStyle, maximumWidth: maximumWidth)
         }
@@ -327,14 +432,14 @@ internal enum VerticalCandidateLayoutEngine {
         if scrollerStyle == .legacy {
             let scrollerHeight = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
             let height =
-                CGFloat(fitted.pageSize) * metrics.rowPitch - CandidateStyle.Decoration.separator
+                CGFloat(pageSize) * metrics.rowPitch - CandidateStyle.Decoration.separator
             if height + scrollerHeight > maximumHeight,
-                candidates.count > fitted.pageSize * fitted.verticalMaximumVisibleColumns
+                candidates.count > pageSize * configuration.verticalMaximumVisibleColumns
                     || columns(expanded: true).hasHorizontalScroller
             {
-                fitted = configurationFittingHeight(
-                    configuration, metrics: metrics, availableHeight: maximumHeight - scrollerHeight
-                )
+                pageSize = Self.pageSize(
+                    for: configuration, metrics: metrics,
+                    availableHeight: maximumHeight - scrollerHeight)
             }
         }
         return columns(expanded: expanded)
@@ -342,8 +447,8 @@ internal enum VerticalCandidateLayoutEngine {
 
     private static func columnLayout(
         candidates: [Candidate],
-        keyLabels: [CandidateKeyLabel],
         configuration: CandidateConfiguration,
+        pageSize: Int,
         metrics: CandidateMetrics,
         selectedIndex: Int,
         expanded: Bool,
@@ -351,29 +456,24 @@ internal enum VerticalCandidateLayoutEngine {
         maximumWidth: CGFloat
     ) -> CandidatePanelLayout {
         guard !candidates.isEmpty else { return .empty }
-        let count = expanded ? candidates.count : min(candidates.count, configuration.pageSize)
+        let count = expanded ? candidates.count : min(candidates.count, pageSize)
         var columns: [CandidateLayoutGroup] = []
         var x: CGFloat = 0
         var height: CGFloat = 0
-        for start in stride(from: 0, to: count, by: configuration.pageSize) {
-            let members = Array(candidates[start..<min(start + configuration.pageSize, count)])
+        for start in stride(from: 0, to: count, by: pageSize) {
+            let members = Array(candidates[start..<min(start + pageSize, count)])
             let column = layout(
                 candidates: members,
-                keyLabels: keyLabels,
                 configuration: configuration,
                 metrics: metrics,
-                numberingAnchor: 0,
                 scrollerStyle: scrollerStyle,
                 maximumWidth: maximumWidth
             )
             height = max(height, column.windowSize.height)
-            let isSelectedColumn =
-                selectedIndex >= start && selectedIndex < start + configuration.pageSize
             let items = column.items.map { item in
                 var item = item
                 item.candidateIndex += start
                 item.frame.origin.x = x
-                item.showsIndexText = item.showsIndexText && (!expanded || isSelectedColumn)
                 return item
             }
             columns.append(CandidateLayoutGroup(items: items))
@@ -413,16 +513,14 @@ internal enum VerticalCandidateLayoutEngine {
             hasVerticalScroller: false,
             cornerRadius: metrics.cornerRadius,
             hasHorizontalScroller: hasScroller,
-            pageSize: configuration.pageSize
+            pageSize: pageSize
         )
     }
 
     static func layout(
         candidates: [Candidate],
-        keyLabels: [CandidateKeyLabel],
         configuration: CandidateConfiguration,
         metrics: CandidateMetrics,
-        numberingAnchor: Int,
         scrollerStyle: NSScroller.Style,
         maximumWidth: CGFloat = .greatestFiniteMagnitude,
         maximumHeight: CGFloat = .greatestFiniteMagnitude
@@ -430,21 +528,11 @@ internal enum VerticalCandidateLayoutEngine {
         guard !candidates.isEmpty else {
             return .empty
         }
-        let configuration = configurationFittingHeight(
-            configuration, metrics: metrics, availableHeight: maximumHeight)
-        let labelsEnabled = !keyLabels.isEmpty
-        let showsIndex = configuration.showsIndexColumn(for: keyLabels)
-        let maximumCandidateWidth = max(
-            metrics.candidateFont.pointSize,
-            candidates.map {
-                ceil(metrics.width(of: $0.displayString, font: metrics.candidateFont))
-            }.max() ?? 0
-        )
-        let detailCandidates = candidates.compactMap(\.detail)
-        let maximumDetailWidth =
-            metrics.keyLabelDetailWidth ?? detailCandidates.map {
-                ceil(metrics.width(of: $0, font: metrics.detailFont))
-            }.max() ?? 0
+        let pageSize = pageSize(
+            for: configuration, metrics: metrics, availableHeight: maximumHeight)
+        let showsIndex = configuration.keys.display == .leading
+        let maximumCandidateWidth = candidates.map(metrics.candidateWidth).max() ?? 0
+        let maximumDetailWidth = candidates.map(metrics.detailWidth).max() ?? 0
         let baseCellWidth = metrics.baseCellWidth(showsIndexColumn: showsIndex)
         // Extra trailing space balances the larger candidate against the smaller index label.
         // It is rounded like the other spacings: a fractional column is narrower than the
@@ -454,7 +542,7 @@ internal enum VerticalCandidateLayoutEngine {
             ? (metrics.candidateFont.pointSize * CandidateStyle.Spacing.opticalTrailingEm).rounded()
             : 0
         let naturalTrailing = metrics.trailingPadding + opticalTrailingPadding
-        let overflowing = candidates.count > configuration.pageSize
+        let overflowing = candidates.count > pageSize
         let nativeGutter =
             overflowing ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: scrollerStyle) : 0
         let reservedGutter =
@@ -496,32 +584,28 @@ internal enum VerticalCandidateLayoutEngine {
             windowWidth = itemWidth
         }
 
-        let visibleRows = min(candidates.count, configuration.pageSize)
+        let visibleRows = min(candidates.count, pageSize)
         let windowHeight =
             CGFloat(visibleRows) * metrics.rowPitch - CandidateStyle.Decoration.separator
         let documentHeight =
             CGFloat(candidates.count) * metrics.rowPitch - CandidateStyle.Decoration.separator
 
         let items = candidates.indices.map { index in
-            let relativeIndex = index - numberingAnchor
-            let isNumbered = relativeIndex >= 0 && relativeIndex < configuration.pageSize
-            let indexText =
-                isNumbered && keyLabels.indices.contains(relativeIndex)
-                ? keyLabels[relativeIndex].displayedText
-                : ""
+            let frame = NSRect(
+                x: 0,
+                y: CGFloat(index) * metrics.rowPitch,
+                width: itemWidth,
+                height: metrics.itemHeight
+            )
             return CandidateLayoutItem(
                 candidateIndex: index,
-                frame: NSRect(
-                    x: 0,
-                    y: CGFloat(index) * metrics.rowPitch,
-                    width: itemWidth,
-                    height: metrics.itemHeight
-                ),
-                indexText: indexText,
-                showsIndexText: labelsEnabled && isNumbered,
-                showsDetail: showsDetails
-                    && (configuration.showsKeyLabelsAsDetails || candidates[index].detail != nil),
-                alignedCandidateWidth: showsDetails ? maximumCandidateWidth : nil
+                frame: frame,
+                textRects: metrics.textRects(
+                    for: candidates[index], in: frame.size, showsIndexColumn: showsIndex,
+                    showsDetail: showsDetails
+                        && (configuration.keys.display == .shifted
+                            || candidates[index].detail != nil),
+                    candidateColumnWidth: maximumCandidateWidth)
             )
         }
         let separators = CandidatePanelLayout.horizontalSeparators(
@@ -535,7 +619,7 @@ internal enum VerticalCandidateLayoutEngine {
             spotlightRect: nil,
             hasVerticalScroller: overflowing,
             cornerRadius: metrics.cornerRadius,
-            pageSize: configuration.pageSize
+            pageSize: pageSize
         )
     }
 }

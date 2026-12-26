@@ -48,9 +48,7 @@ public enum CandidateNavigation: Int, Sendable {
 public struct CandidateConfiguration: Equatable, Sendable {
     public var orientation: CandidateOrientation
     public var allowsExpansion: Bool
-    public var pageSize: Int
-    /// Render key labels after the candidate, replacing its detail and omitting the index column.
-    public var showsKeyLabelsAsDetails: Bool
+    public var keys: CandidateSelectionKeys
     public var animationDuration: TimeInterval
     public var verticalMaximumVisibleColumns: Int
     /// Whether `handleKeyEvent(_:)` commits the candidate whose index label matches the key.
@@ -59,24 +57,17 @@ public struct CandidateConfiguration: Equatable, Sendable {
     public init(
         orientation: CandidateOrientation = .horizontal,
         allowsExpansion: Bool = true,
-        pageSize: Int = 9,
-        showsKeyLabelsAsDetails: Bool = false,
+        keys: CandidateSelectionKeys = CandidateSelectionKeys("123456789"),
         animationDuration: TimeInterval = 0.2,
         verticalMaximumVisibleColumns: Int = 5,
         handlesIndexLabelKeys: Bool = true
     ) {
         self.orientation = orientation
         self.allowsExpansion = allowsExpansion
-        self.pageSize = pageSize
-        self.showsKeyLabelsAsDetails = showsKeyLabelsAsDetails
+        self.keys = keys
         self.animationDuration = animationDuration
         self.verticalMaximumVisibleColumns = verticalMaximumVisibleColumns
         self.handlesIndexLabelKeys = handlesIndexLabelKeys
-    }
-
-    // Key labels shown as details replace the index column.
-    func showsIndexColumn(for keyLabels: [CandidateKeyLabel]) -> Bool {
-        !keyLabels.isEmpty && !showsKeyLabelsAsDetails
     }
 
     public static var `default`: CandidateConfiguration {
@@ -88,11 +79,14 @@ public struct CandidateConfiguration: Equatable, Sendable {
 public final class Candidate: NSObject {
     @objc public let displayString: String
     @objc public let detail: String?
-    @objc public var accessibilityReading: String?
+    @objc public let accessibilityReading: String?
 
-    @objc public init(displayString: String, detail: String? = nil) {
+    @objc public init(
+        displayString: String, detail: String? = nil, accessibilityReading: String? = nil
+    ) {
         self.displayString = displayString
         self.detail = detail?.isEmpty == true ? nil : detail
+        self.accessibilityReading = accessibilityReading
         super.init()
     }
 }
@@ -112,11 +106,6 @@ public final class CandidateKeyLabel: NSObject {
 @MainActor
 @objc(CKCandidateControllerDelegate)
 public protocol CandidateControllerDelegate: AnyObject {
-    func candidateCountForController(_ controller: CandidateController) -> UInt
-    func candidateController(_ controller: CandidateController, candidateAtIndex index: UInt)
-        -> String
-    func candidateController(_ controller: CandidateController, detailAtIndex index: UInt)
-        -> String?
     func candidateController(
         _ controller: CandidateController,
         requestExplanationFor candidate: String,
@@ -124,11 +113,6 @@ public protocol CandidateControllerDelegate: AnyObject {
     ) -> String?
     func candidateController(
         _ controller: CandidateController, didSelectCandidateAtIndex index: UInt)
-
-    @objc optional func candidateController(
-        _ controller: CandidateController,
-        accessibilityReadingAtIndex index: UInt
-    ) -> String?
 }
 
 @MainActor
@@ -139,52 +123,11 @@ public class CandidateController: NSWindowController {
     public var onSelectionChange: ((Int, Candidate) -> Void)?
     public var onConfirmation: ((Int, Candidate) -> Void)?
 
-    @objc public var tooltip = "" {
-        didSet {
-            guard tooltip != oldValue else { return }
-            finishFrameTransition()
-            rebuildLayout()
-        }
-    }
+    public var presentation: CandidatePresentation { state.presentation }
 
-    @objc public var candidateFont: NSFont {
-        didSet {
-            guard candidateFont != oldValue else {
-                return
-            }
-            finishFrameTransition()
-            rebuildLayout()
-        }
-    }
+    /// Empty while the keys are hidden.
+    @objc public var keyLabels: [CandidateKeyLabel] { state.numbering.keyLabels }
 
-    /// Only the font family is used; the label size always follows `candidateFont`.
-    @objc public var keyLabelFont: NSFont {
-        didSet {
-            guard keyLabelFont != oldValue else {
-                return
-            }
-            finishFrameTransition()
-            rebuildLayout()
-        }
-    }
-
-    @objc public var keyLabels: [CandidateKeyLabel] {
-        didSet {
-            guard
-                !keyLabels.elementsEqual(
-                    oldValue, by: { $0.key == $1.key && $0.displayedText == $1.displayedText })
-            else {
-                return
-            }
-            finishFrameTransition()
-            rebuildLayout()
-        }
-    }
-
-    public private(set) var configuration: CandidateConfiguration
-    public private(set) var candidates: [Candidate] = []
-    public private(set) var clientAppearance: NSAppearance?
-    public private(set) var clientBundleIdentifier: String?
     private var previewAccentColor: NSColor?
 
     @_spi(CandidatePreview)
@@ -192,17 +135,14 @@ public class CandidateController: NSWindowController {
         view: NSView, setColors: (NSColor, NSColor) -> Void
     ) {
         let font = NSFont.systemFont(ofSize: CandidateStyle.Typography.referenceSize)
-        let metrics = CandidateMetrics(
-            requestedCandidateFont: font, requestedIndexFont: font)
-        let candidate = Candidate(displayString: text)
-        let item = CandidateItemView(
-            frame: NSRect(
-                x: 0, y: 0,
-                width: metrics.intrinsicWidth(for: candidate, showsIndexColumn: true),
-                height: metrics.itemHeight),
-            candidate: candidate, candidateIndex: 0, indexText: "1", showsIndexText: true,
-            selected: true, selectionColors: .system, metrics: metrics,
-            reservesIndexSlot: true, showsDetail: false, alignedCandidateWidth: nil)
+        let state = CandidatePanelState(
+            CandidatePresentation(
+                candidates: [Candidate(displayString: text)],
+                candidateFont: font, keyLabelFont: font))
+        let layoutItem = state.layout.items[0]
+        let item = CandidateItemView(candidateIndex: 0, content: state.content(of: layoutItem))
+        item.frame = layoutItem.frame
+        item.selected = true
         return (
             item,
             { background, foreground in
@@ -230,35 +170,14 @@ public class CandidateController: NSWindowController {
     /// `UInt.max` while there are no candidates. Assigned values clamp to the last candidate.
     @objc public var selectedCandidateIndex: UInt {
         get {
-            selectionIndex < 0 ? UInt.max : UInt(selectionIndex)
+            state.selection < 0 ? UInt.max : UInt(state.selection)
         }
         set {
             setSelection(Int(clamping: newValue))
         }
     }
 
-    internal var selectionIndex = -1
-
-    @objc public var visible: Bool {
-        get { window?.isVisible == true }
-        set {
-            let wasVisible = visible
-            if newValue {
-                guard !candidates.isEmpty else {
-                    window?.orderOut(nil)
-                    return
-                }
-                if !wasVisible {
-                    updateLayout()
-                }
-                window?.orderFrontRegardless()
-                notifyAccessibilityPresentation(wasVisible: wasVisible)
-            } else {
-                finishFrameTransition()
-                window?.orderOut(nil)
-            }
-        }
-    }
+    @objc public var visible: Bool { window?.isVisible == true }
 
     internal let candidatePanel: CandidatePanel
     internal let backdropView: CandidateBackdropView
@@ -266,31 +185,17 @@ public class CandidateController: NSWindowController {
     internal let scrollView: NSScrollView
     internal let canvasView: CandidateCanvasView
 
-    internal var currentLayout = CandidatePanelLayout.empty
-    private var layoutScreenSize = NSSize.zero
+    internal private(set) var state: CandidatePanelState
+    internal var placement = CandidatePlacement()
     internal let renderer = CandidateRenderer()
     internal var accessibilityItems: [CandidateAccessibilityItem] = []
-    internal var isExpanded = false
-    internal var verticalNumberingAnchor = 0
-    // Widths of the current candidates' text by font, so repeated layouts reuse them.
-    private var textWidths: [NSFontDescriptor: [String: CGFloat]] = [:]
     internal var isFrameTransitionActive: Bool { frameTransitionDriver != nil }
-    internal var lastPlacementContext: CandidatePlacementContext?
     internal var frameTransitionDriver: CandidateTransitionDriver?
     public private(set) var placementSide: CandidatePlacementSide?
     internal var resolvedSelectionColors = CandidateSelectionColors.system
 
-    public convenience init() {
-        self.init(configuration: .default)
-    }
-
-    public init(configuration: CandidateConfiguration) {
-        self.configuration = configuration
-        self.candidateFont = .systemFont(ofSize: CandidateStyle.Typography.referenceSize)
-        self.keyLabelFont = .systemFont(ofSize: NSFont.systemFontSize)
-        self.keyLabels = "1234567890".map {
-            CandidateKeyLabel(key: String($0), displayedText: String($0))
-        }
+    public init() {
+        state = CandidatePanelState(CandidatePresentation(candidates: []))
 
         let panel = CandidatePanel()
         let canvas = CandidateCanvasView(frame: .zero)
@@ -344,8 +249,8 @@ public class CandidateController: NSWindowController {
     }
 
     internal func refreshTheme() {
-        candidatePanel.appearance = clientAppearance
-        backdropView.synchronizeAppearance(clientAppearance)
+        candidatePanel.appearance = presentation.clientAppearance
+        backdropView.synchronizeAppearance(presentation.clientAppearance)
         refreshContentTheme()
         candidatePanel.contentView?.needsDisplay = true
         backdropView.needsDisplay = true
@@ -359,7 +264,7 @@ public class CandidateController: NSWindowController {
         // Content inherits the glass appearance, which can differ from the client's scheme.
         resolvedSelectionColors = CandidateThemeResolver.resolvedSelectionColors(
             appearance: canvasView.effectiveAppearance,
-            clientBundleIdentifier: clientBundleIdentifier,
+            clientBundleIdentifier: presentation.clientBundleIdentifier,
             accentOverride: previewAccentColor
         )
         for case let itemView as CandidateItemView in canvasView.subviews {
@@ -371,107 +276,45 @@ public class CandidateController: NSWindowController {
     internal func handlePreferredScrollerStyleChange(to style: NSScroller.Style) {
         finishFrameTransition()
         scrollView.scrollerStyle = style
-        guard !candidates.isEmpty else {
-            return
-        }
-        rebuildLayout()
+        followEnvironment()
     }
 
-    // The input method always hides the panel before reconfiguring it, and the preview
-    // repositions it afterward, so applying a configuration only needs to rebuild the layout.
-    public func apply(configuration newConfiguration: CandidateConfiguration) {
-        guard newConfiguration != configuration else {
-            return
-        }
-        finishFrameTransition()
-        configuration = newConfiguration
-        resetPresentationState()
-        rebuildLayout()
-    }
-
-    @objc(synchronizeThemeWithClientAppearance:clientBundleIdentifier:)
-    public func synchronizeTheme(
-        clientAppearance: NSAppearance?,
-        clientBundleIdentifier: String?
-    ) {
-        self.clientAppearance = clientAppearance
-        self.clientBundleIdentifier = clientBundleIdentifier
-        refreshTheme()
-    }
-
-    @objc public func reloadData() {
-        guard let delegate else {
-            replaceCandidates([], initialSelectedIndex: 0)
-            return
-        }
-
-        let newCandidates = (0..<delegate.candidateCountForController(self)).map { index in
-            let candidate = Candidate(
-                displayString: delegate.candidateController(self, candidateAtIndex: index),
-                detail: delegate.candidateController(self, detailAtIndex: index)
-            )
-            candidate.accessibilityReading = delegate.candidateController?(
-                self, accessibilityReadingAtIndex: index)
-            return candidate
-        }
-        replaceCandidates(newCandidates, initialSelectedIndex: 0)
-    }
-
-    /// A non-empty list always has a selection, so `initialSelectedIndex` clamps to its bounds.
-    public func replaceCandidates(_ newCandidates: [Candidate], initialSelectedIndex: Int) {
-        finishFrameTransition()
-        candidates = newCandidates
-        // Keep only widths for the current list, so the cache stays bounded.
-        textWidths.removeAll()
+    /// Replaces everything that the panel shows, and shows it unless there are no candidates.
+    public func present(_ presentation: CandidatePresentation, at position: CandidatePosition) {
+        // The panel stays hidden until everything is in place, and VoiceOver announces it as new.
+        hide()
+        state = CandidatePanelState(presentation, environment: state.environment)
         resetAccessibilityItems()
-        selectionIndex =
-            candidates.isEmpty ? -1 : min(max(initialSelectedIndex, 0), candidates.count - 1)
-        resetPresentationState()
-        rebuildLayout()
+        scroll(to: .zero)
+        refreshTheme()
+        guard !presentation.candidates.isEmpty else { return }
+        move(to: position)
         emitSelectionChange(from: -1)
+        window?.orderFrontRegardless()
+        notifyAccessibilityPresentation()
     }
 
-    public func show(
-        near anchorRect: NSRect,
-        usesVerticalText: Bool = false,
-        compositionRect: NSRect? = nil,
-        compositionLeadingX: CGFloat? = nil,
-        compositionTrailingXProvider: (() -> CGFloat)? = nil
-    ) {
-        guard !candidates.isEmpty, let window else {
-            window?.orderOut(nil)
-            return
-        }
-
+    /// Moves the panel without changing what it shows.
+    public func move(to position: CandidatePosition) {
         finishFrameTransition()
-        lastPlacementContext = CandidatePlacementContext(
-            anchorRect: anchorRect,
-            usesVerticalText: usesVerticalText,
-            compositionRect: compositionRect,
-            compositionLeadingX: compositionLeadingX,
-            compositionTrailingXProvider: compositionTrailingXProvider
-        )
-        let wasVisible = window.isVisible
-        updateLayout()
-        window.orderFrontRegardless()
-        notifyAccessibilityPresentation(wasVisible: wasVisible)
+        switch position {
+        case .near(let anchor):
+            placement.anchor = anchor
+            render()
+        case .mainScreenCenter:
+            guard let bounds = placement.screens().main?.visibleFrame, let window else { return }
+            // Centering needs the final window size, even while the panel is still hidden.
+            if !visible { render() }
+            movePanelManually(
+                to: NSPoint(
+                    x: bounds.midX - window.frame.width / 2,
+                    y: bounds.midY - window.frame.height / 2))
+        }
     }
 
-    public func centerOnMainScreen() {
+    public func hide() {
         finishFrameTransition()
-        guard let screen = NSScreen.main ?? NSScreen.screens.first, let window else {
-            return
-        }
-        // Centering needs the final window size, even while the panel is still hidden.
-        if !visible {
-            updateLayout()
-        }
-        let visibleFrame = screen.visibleFrame
-        let point = NSPoint(
-            x: visibleFrame.midX - window.frame.width / 2,
-            y: visibleFrame.midY - window.frame.height / 2
-        )
-        movePanelManually(to: point)
+        window?.orderOut(nil)
     }
 
     internal func movePanelManually(to origin: NSPoint) {
@@ -479,41 +322,32 @@ public class CandidateController: NSWindowController {
         guard let window else { return }
         window.setFrameOrigin(origin)
         // A manual position replaces the composition anchor until the host supplies a new one.
-        lastPlacementContext = nil
+        placement.anchor = nil
         placementSide = nil
-        if layoutAvailableSize != layoutScreenSize {
-            rebuildLayout()
-        }
+        followEnvironment()
     }
 
     @objc(navigate:)
     @discardableResult
     public func navigate(_ navigation: CandidateNavigation) -> Bool {
-        guard visible, !candidates.isEmpty else {
+        guard visible else {
             return false
         }
         finishFrameTransition()
-
-        var context = CandidateNavigationContext(
-            kind: panelKind, selection: selectionIndex,
-            count: candidates.count, pageSize: effectivePageSize, expanded: isExpanded)
-        if panelKind == .horizontal {
-            context.pages = HorizontalCandidateLayoutEngine.pages(
-                candidates: candidates, keyLabels: keyLabels, configuration: configuration,
-                metrics: metrics, maximumWidth: layoutAvailableWidth
-            ).map(\.candidateIndexes)
-        }
-        guard let decision = CandidateNavigationReducer.resolve(navigation, context: context)
-        else {
+        let previousSelection = state.selection
+        let wasExpanded = state.isExpanded
+        guard state.navigate(navigation) else {
             // A key that cannot move the selection still brings it back into view.
             ensureSelectionVisible()
             return false
         }
-        if let expansion = decision.expanded, expansion != isExpanded {
-            performExpansionTransition(expanding: expansion, targetSelection: decision.selection)
+        if state.isExpanded != wasExpanded {
+            animateExpansion()
         } else {
-            setSelection(decision.selection)
+            scrollToPage(from: previousSelection)
+            render()
         }
+        emitSelectionChange(from: previousSelection)
         return true
     }
 
@@ -562,7 +396,7 @@ public class CandidateController: NSWindowController {
             }
         }
 
-        guard configuration.handlesIndexLabelKeys,
+        guard presentation.configuration.handlesIndexLabelKeys,
             !flags.contains(.option),
             !flags.contains(.shift),
             let characters = event.charactersIgnoringModifiers,
@@ -575,12 +409,12 @@ public class CandidateController: NSWindowController {
 
     @objc @discardableResult
     public func highlightNextCandidate() -> Bool {
-        navigate(configuration.orientation == .vertical ? .down : .right)
+        navigate(presentation.configuration.orientation == .vertical ? .down : .right)
     }
 
     @objc @discardableResult
     public func highlightPreviousCandidate() -> Bool {
-        navigate(configuration.orientation == .vertical ? .up : .left)
+        navigate(presentation.configuration.orientation == .vertical ? .up : .left)
     }
 
     @objc @discardableResult
@@ -594,17 +428,15 @@ public class CandidateController: NSWindowController {
     }
 
     @objc public func candidateIndexAtKeyLabelIndex(_ index: UInt) -> UInt {
-        guard let resolved = relativeCandidateIndex(at: Int(index)) else {
+        guard visible, let resolved = state.numbering.candidateIndex(atSlot: Int(clamping: index))
+        else {
             return UInt.max
         }
         return UInt(resolved)
     }
 
     public func candidateIndex(forIndexLabel label: Character) -> Int? {
-        guard let position = indexLabelPosition(matching: label) else {
-            return nil
-        }
-        return relativeCandidateIndex(at: position)
+        visible ? state.numbering.candidateIndex(forKey: label) : nil
     }
 
     @discardableResult
@@ -617,168 +449,46 @@ public class CandidateController: NSWindowController {
     }
 
     @objc public func confirmSelectedCandidate() {
-        confirmCandidate(at: selectionIndex)
+        confirmCandidate(at: state.selection)
     }
 
-    internal var panelKind: CandidatePanelKind {
-        CandidatePanelKind.resolve(configuration: configuration)
+    // The screen or the scrollers can change while the panel is open.
+    private func followEnvironment() {
+        if visible, state.environment != environment { render() }
     }
 
-    internal var metrics: CandidateMetrics {
-        CandidateMetrics(
-            requestedCandidateFont: candidateFont,
-            requestedIndexFont: keyLabelFont,
-            keyLabelDetails: configuration.showsKeyLabelsAsDetails
-                ? keyLabels.prefix(configuration.pageSize).map(\.displayedText) : nil,
-            measureText: { [weak self] text, font in
-                self?.measuredWidth(of: text, font: font)
-                    ?? CandidateMetrics.textWidth(text, font: font)
-            }
-        )
+    private var environment: CandidatePanelState.Environment {
+        CandidatePanelState.Environment(
+            availableSize: placement.availableSize(forPanelAt: window?.frame ?? .zero),
+            scrollerStyle: scrollView.scrollerStyle)
     }
 
-    private func measuredWidth(of text: String, font: NSFont) -> CGFloat {
-        if let width = textWidths[font.fontDescriptor]?[text] {
-            return width
-        }
-        let width = CandidateMetrics.textWidth(text, font: font)
-        textWidths[font.fontDescriptor, default: [:]][text] = width
-        return width
-    }
-
-    internal var effectivePageSize: Int {
-        currentLayout.pageSize ?? configuration.pageSize
-    }
-
-    private var layoutAvailableHeight: CGFloat {
-        layoutAvailableSize.height - contentView.headerHeight
-    }
-
-    internal var layoutAvailableWidth: CGFloat {
-        layoutAvailableSize.width
-    }
-
-    internal var layoutAvailableSize: NSSize {
-        if let context = lastPlacementContext {
-            let size = placementScreen(for: context.anchorRect).visibleFrame.size
-            return NSSize(width: max(1, size.width), height: max(1, size.height))
-        }
-        return window?.screen?.visibleFrame.size ?? NSScreen.main?.visibleFrame.size
-            ?? NSSize(
-                width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    }
-
-    internal func resetPresentationState() {
-        isExpanded = false
-        verticalNumberingAnchor = 0
-        scrollView.contentView.scroll(to: .zero)
-    }
-
-    // The input method reconfigures the hidden panel several times before showing it,
-    // so a hidden panel waits until it is shown to build its layout.
-    internal func rebuildLayout() {
-        guard visible else {
-            return
-        }
-        updateLayout()
-    }
-
-    private func updateLayout() {
-        let preservedScrollOrigin = scrollView.contentView.bounds.origin
-        let newLayout = makeCurrentLayout()
-        currentLayout = newLayout
-        render(layout: newLayout, preservedScrollOrigin: preservedScrollOrigin)
-    }
-
-    // Besides building the layout, this records the screen size, configures the header,
-    // and syncs isExpanded to the selection.
-    internal func makeCurrentLayout() -> CandidatePanelLayout {
-        layoutScreenSize = layoutAvailableSize
-        let metrics = self.metrics
-        contentView.configure(title: candidates.isEmpty ? "" : tooltip, metrics: metrics)
-        var newLayout: CandidatePanelLayout
-        switch panelKind {
-        case .verticalExpandable:
-            newLayout = VerticalCandidateLayoutEngine.expandableLayout(
-                candidates: candidates,
-                keyLabels: keyLabels,
-                configuration: configuration,
-                metrics: metrics,
-                selectedIndex: selectionIndex,
-                expanded: isExpanded,
-                scrollerStyle: scrollView.scrollerStyle,
-                maximumWidth: layoutAvailableWidth,
-                maximumHeight: layoutAvailableHeight
-            )
-            if !isExpanded, selectionIndex >= (newLayout.pageSize ?? configuration.pageSize) {
-                isExpanded = true
-                newLayout = expandedLayout
-            }
-        case .horizontal:
-            let pages = HorizontalCandidateLayoutEngine.pages(
-                candidates: candidates,
-                keyLabels: keyLabels,
-                configuration: configuration,
-                metrics: metrics,
-                maximumWidth: layoutAvailableWidth
-            )
-            newLayout = HorizontalCandidateLayoutEngine.layout(
-                pages: pages,
-                pageIndex: pages.firstIndex { $0.candidateIndexes.contains(selectionIndex) } ?? 0,
-                keyLabels: keyLabels,
-                metrics: metrics
-            )
-        case .vertical:
-            newLayout = VerticalCandidateLayoutEngine.layout(
-                candidates: candidates,
-                keyLabels: keyLabels,
-                configuration: configuration,
-                metrics: metrics,
-                numberingAnchor: verticalNumberingAnchor,
-                scrollerStyle: scrollView.scrollerStyle,
-                maximumWidth: layoutAvailableWidth,
-                maximumHeight: layoutAvailableHeight
-            )
-        }
-        reserveHeader(in: &newLayout)
-        return newLayout
-    }
-
-    private func reserveHeader(in layout: inout CandidatePanelLayout) {
-        layout.reserveHeader(
-            height: contentView.headerHeight,
-            minimumWidth: min(layoutAvailableWidth, contentView.minimumHeaderWidth))
-    }
-
-    internal func render(layout: CandidatePanelLayout, preservedScrollOrigin: NSPoint) {
-        synchronizeItemViews(with: layout)
+    private func render(scrollOrigin: NSPoint? = nil) {
+        state.adapt(to: environment)
+        let layout = state.layout
+        let origin = scrollOrigin ?? scrollView.contentView.bounds.origin
+        contentView.configure(state.header)
+        synchronizeItemViews()
         configureScrollers(for: layout)
 
-        updateWindowSize(layout.windowSize)
+        updateWindowFrame()
         // AppKit can round fractional window sizes. Match the accepted size during redraws,
         // just as expansion transitions do, so selection changes cannot shift the border.
         let acceptedWindowSize = window?.frame.size ?? layout.windowSize
         layoutContent(size: acceptedWindowSize)
         backdropView.frame = NSRect(origin: .zero, size: acceptedWindowSize)
-        scrollView.contentView.scroll(to: clampedScrollOrigin(preservedScrollOrigin))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scroll(to: layout.clampedScrollOrigin(origin))
         ensureSelectionVisible()
         if visible {
             NSAccessibility.post(element: canvasView, notification: .layoutChanged)
         }
     }
 
-    private func synchronizeItemViews(with layout: CandidatePanelLayout) {
-        let metrics = self.metrics
-        let reservesIndexSlot = configuration.showsIndexColumn(for: keyLabels)
+    private func synchronizeItemViews() {
         renderer.synchronize(
-            layout: layout, candidates: candidates, metrics: metrics,
-            reservesIndexSlot: reservesIndexSlot,
-            selection: selectionIndex, colors: resolvedSelectionColors, canvas: canvasView,
-            makeItem: {
-                makeItemView(for: $0, metrics: metrics, reservesIndexSlot: reservesIndexSlot)
-            })
-        backdropView.cornerRadius = layout.cornerRadius
+            layout: state.layout, selection: state.selection, colors: resolvedSelectionColors,
+            canvas: canvasView, content: state.content(of:), makeItem: makeItemView)
+        backdropView.cornerRadius = state.layout.cornerRadius
     }
 
     internal func configureScrollers(for layout: CandidatePanelLayout) {
@@ -794,24 +504,10 @@ public class CandidateController: NSWindowController {
         contentView.layoutSubtreeIfNeeded()
     }
 
-    internal func makeItemView(
-        for item: CandidateLayoutItem,
-        metrics: CandidateMetrics,
-        reservesIndexSlot: Bool
+    private func makeItemView(
+        candidateIndex: Int, content: CandidateItemContent
     ) -> CandidateItemView {
-        let view = CandidateItemView(
-            frame: item.frame,
-            candidate: candidates[item.candidateIndex],
-            candidateIndex: item.candidateIndex,
-            indexText: item.indexText,
-            showsIndexText: item.showsIndexText,
-            selected: item.candidateIndex == selectionIndex,
-            selectionColors: resolvedSelectionColors,
-            metrics: metrics,
-            reservesIndexSlot: reservesIndexSlot,
-            showsDetail: item.showsDetail,
-            alignedCandidateWidth: item.alignedCandidateWidth
-        )
+        let view = CandidateItemView(candidateIndex: candidateIndex, content: content)
         view.onSelect = { [weak self] index in
             guard self?.isFrameTransitionActive == false else { return }
             // A clicked candidate is already on screen, so the viewport stays where it is.
@@ -824,17 +520,16 @@ public class CandidateController: NSWindowController {
         return view
     }
 
-    internal func updateWindowSize(_ size: NSSize) {
-        applyWindowFramePreservingTopLeft(reanchoredWindowFrame(for: size), display: true)
+    private func updateWindowFrame() {
+        let target = targetPlacement
+        placementSide = target.side
+        applyWindowFramePreservingTopLeft(target.frame, display: true)
     }
 
-    internal func windowFrame(topLeft: NSPoint, size: NSSize) -> NSRect {
-        NSRect(
-            x: topLeft.x,
-            y: topLeft.y - size.height,
-            width: size.width,
-            height: size.height
-        )
+    private var targetPlacement: CandidatePlacement.Result {
+        placement.place(
+            state.layout.windowSize, reserving: state.reservedWindowSize,
+            from: window?.frame ?? .zero)
     }
 
     private func applyWindowFramePreservingTopLeft(_ frame: NSRect, display: Bool = false) {
@@ -853,158 +548,46 @@ public class CandidateController: NSWindowController {
         frameTransitionDriver?.finish()
     }
 
-    internal func reanchoredWindowFrame(for size: NSSize) -> NSRect {
-        guard let window else {
-            return .zero
-        }
-        guard let context = lastPlacementContext else {
-            let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
-            let bounds = window.screen?.visibleFrame ?? screenFrame(containing: topLeft)
-            let fitted = CandidatePlacementEngine.fittedTopLeft(
-                topLeft, windowSize: size, bounds: bounds)
-            // Manual placement replaces the text anchor, but resizing still respects screen bounds.
-            return windowFrame(topLeft: fitted, size: size)
-        }
-        let result = placementResult(for: size, context: context)
-        placementSide = result.side
-        return windowFrame(topLeft: result.topLeft, size: size)
-    }
-
-    internal func placementResult(
-        for windowSize: NSSize,
-        context: CandidatePlacementContext
-    ) -> CandidatePlacementResult {
-        var requiredSize = windowSize
-        if panelKind == .verticalExpandable, !isExpanded,
-            candidates.count > effectivePageSize
-        {
-            var expanded = expandedLayout
-            reserveHeader(in: &expanded)
-            requiredSize = expanded.windowSize
-        }
-        return CandidatePlacementEngine.place(
-            windowSize: windowSize,
-            requiredSize: requiredSize,
-            anchorRect: context.anchorRect,
-            screen: placementScreen(for: context.anchorRect),
-            usesVerticalText: context.usesVerticalText,
-            compositionRect: context.compositionRect,
-            compositionLeadingX: context.compositionLeadingX ?? context.anchorRect.minX,
-            compositionTrailingX: {
-                context.compositionTrailingXProvider?() ?? context.anchorRect.maxX
-            }
-        )
-    }
-
-    private func placementScreen(for anchorRect: NSRect) -> CandidateScreenGeometry {
-        let screenGeometries = NSScreen.screens.map {
-            CandidateScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame)
-        }
-        let fallbackScreen = (NSScreen.main ?? NSScreen.screens.first).map {
-            CandidateScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame)
-        }
-        return CandidatePlacementEngine.screen(
-            for: anchorRect,
-            screens: screenGeometries,
-            fallback: fallbackScreen
-        )
-    }
-
     internal func setSelection(_ requestedIndex: Int, alignsViewportToPage: Bool = true) {
         finishFrameTransition()
-        let newIndex =
-            candidates.isEmpty ? -1 : min(max(requestedIndex, 0), candidates.count - 1)
-
-        guard newIndex != selectionIndex else {
-            renderer[newIndex]?.needsDisplay = true
+        let previousIndex = state.selection
+        state.select(requestedIndex)
+        guard state.selection != previousIndex else {
+            renderer[previousIndex]?.needsDisplay = true
             return
         }
-
-        let previousIndex = selectionIndex
-        selectionIndex = newIndex
-        if alignsViewportToPage, currentLayout.hasVerticalScroller,
-            abs(newIndex - previousIndex) > 1
-        {
-            let pageSize = effectivePageSize
-            let pageStart = newIndex / pageSize * pageSize
-            let movingForward = newIndex > previousIndex
-            let row =
-                movingForward
-                ? min(pageStart + pageSize, candidates.count) - 1 : pageStart
-            if let frame = currentLayout.item(for: row)?.frame,
-                !scrollView.contentView.bounds.contains(frame)
-            {
-                let anchor = movingForward ? max(0, row + 1 - pageSize) : row
-                scrollVertical(toAnchor: anchor)
-            }
+        if visible {
+            if alignsViewportToPage { scrollToPage(from: previousIndex) }
+            render()
         }
-        rebuildLayout()
         emitSelectionChange(from: previousIndex)
     }
 
     internal func confirmCandidate(at index: Int) {
-        guard visible, candidates.indices.contains(index) else {
+        guard visible, state.candidates.indices.contains(index) else {
             return
         }
-        let candidate = candidates[index]
-        onConfirmation?(index, candidate)
+        onConfirmation?(index, state.candidates[index])
         delegate?.candidateController(self, didSelectCandidateAtIndex: UInt(index))
-    }
-
-    internal func relativeCandidateIndex(at relativeIndex: Int) -> Int? {
-        guard visible, relativeIndex >= 0, relativeIndex < effectivePageSize else {
-            return nil
-        }
-
-        let indexes: [Int]
-        switch panelKind {
-        case .horizontal:
-            indexes = currentLayout.items.map(\.candidateIndex)
-        case .verticalExpandable:
-            // Shortcuts number the column that holds the selection, or the compact column.
-            let column = isExpanded ? max(selectionIndex, 0) / effectivePageSize : 0
-            let start = column * effectivePageSize
-            indexes = Array(start..<min(start + effectivePageSize, candidates.count))
-        case .vertical:
-            let start = verticalNumberingAnchor
-            indexes = Array(start..<min(start + effectivePageSize, candidates.count))
-        }
-
-        guard indexes.indices.contains(relativeIndex) else {
-            return nil
-        }
-        return indexes[relativeIndex]
-    }
-
-    internal func indexLabelPosition(matching label: Character) -> Int? {
-        keyLabels.prefix(effectivePageSize).firstIndex { keyLabel in
-            keyLabel.key.count == 1 && keyLabel.key.first == label
-        }
     }
 
     internal func emitSelectionChange(from previousIndex: Int) {
         notifyAccessibilitySelection()
-        guard selectionIndex != previousIndex, candidates.indices.contains(selectionIndex) else {
+        guard state.selection != previousIndex, state.candidates.indices.contains(state.selection)
+        else {
             return
         }
-        let candidate = candidates[selectionIndex]
-        onSelectionChange?(selectionIndex, candidate)
+        onSelectionChange?(state.selection, state.candidates[state.selection])
     }
 
-    internal func performExpansionTransition(expanding: Bool, targetSelection: Int) {
+    private func animateExpansion() {
         guard let window else { return }
-        finishFrameTransition()
-        let previousSelection = selectionIndex
-        defer { emitSelectionChange(from: previousSelection) }
+        state.adapt(to: environment)
+        let expanding = state.isExpanded
         let startWindowFrame = window.frame
-        isExpanded = expanding
-        selectionIndex = targetSelection
-        let targetLayout = makeCurrentLayout()
-        currentLayout = targetLayout
-        let previousSide = placementSide
-        let targetWindowFrame = reanchoredWindowFrame(for: targetLayout.windowSize)
-        if previousSide != placementSide {
-            render(layout: targetLayout, preservedScrollOrigin: .zero)
+        let target = targetPlacement
+        guard target.side == placementSide else {
+            render(scrollOrigin: .zero)
             return
         }
 
@@ -1012,23 +595,22 @@ public class CandidateController: NSWindowController {
         // Expanding shows the new columns at once and lets the growing window reveal them.
         // Collapsing keeps the old columns until the shrinking window has hidden them.
         if expanding {
-            synchronizeItemViews(with: targetLayout)
+            synchronizeItemViews()
         }
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = false
         scrollView.verticalScrollElasticity = .none
         scrollView.horizontalScrollElasticity = .none
-        scrollView.contentView.scroll(to: .zero)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scroll(to: .zero)
 
         let driver = CandidateTransitionDriver(
-            duration: configuration.animationDuration,
+            duration: presentation.configuration.animationDuration,
             window: window,
             update: { [weak self] progress in
                 guard let self else { return }
                 let frame = NSRect.interpolated(
                     from: startWindowFrame,
-                    to: targetWindowFrame,
+                    to: target.frame,
                     progress: progress
                 )
                 applyWindowFramePreservingTopLeft(frame)
@@ -1041,8 +623,8 @@ public class CandidateController: NSWindowController {
             },
             completion: { [weak self] in
                 guard let self else { return }
-                render(layout: targetLayout, preservedScrollOrigin: .zero)
-                if targetLayout.hasVerticalScroller || targetLayout.hasHorizontalScroller,
+                render(scrollOrigin: .zero)
+                if state.layout.hasVerticalScroller || state.layout.hasHorizontalScroller,
                     scrollView.scrollerStyle != .legacy
                 {
                     scrollView.flashScrollers()
@@ -1056,86 +638,33 @@ public class CandidateController: NSWindowController {
         driver.start()
     }
 
-    internal var expandedLayout: CandidatePanelLayout {
-        VerticalCandidateLayoutEngine.expandableLayout(
-            candidates: candidates, keyLabels: keyLabels, configuration: configuration,
-            metrics: metrics, selectedIndex: selectionIndex, expanded: true,
-            scrollerStyle: scrollView.scrollerStyle,
-            maximumWidth: layoutAvailableWidth,
-            maximumHeight: layoutAvailableHeight
-        )
+    private func scroll(to origin: NSPoint) {
+        scrollView.contentView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    internal func scrollVertical(toAnchor anchor: Int) {
-        let origin = NSPoint(x: 0, y: CGFloat(anchor) * metrics.rowPitch)
-        scrollView.contentView.scroll(to: clampedScrollOrigin(origin))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-        scrollBoundsDidChange()
+    private func scrollToPage(from previousSelection: Int) {
+        let viewport = scrollView.contentView.bounds
+        if let origin = state.pageScrollOrigin(from: previousSelection, in: viewport) {
+            scroll(to: origin)
+        }
     }
 
     internal func ensureSelectionVisible() {
-        guard selectionIndex >= 0,
-            let frame = currentLayout.item(for: selectionIndex)?.frame,
-            currentLayout.hasVerticalScroller || currentLayout.hasHorizontalScroller
-        else {
-            return
+        let viewport = scrollView.contentView.bounds
+        if let origin = state.layout.scrollOrigin(revealing: state.selection, in: viewport) {
+            scroll(to: origin)
         }
-        let visible = scrollView.contentView.bounds
-        let horizontal = currentLayout.hasHorizontalScroller
-        let viewport = horizontal ? visible.minX...visible.maxX : visible.minY...visible.maxY
-        let item = horizontal ? frame.minX...frame.maxX : frame.minY...frame.maxY
-        var target = viewport.lowerBound
-        if item.lowerBound < viewport.lowerBound {
-            target = item.lowerBound
-        } else if item.upperBound > viewport.upperBound {
-            target = item.upperBound - (viewport.upperBound - viewport.lowerBound)
-        } else {
-            return
-        }
-        let origin = horizontal ? NSPoint(x: target, y: 0) : NSPoint(x: 0, y: target)
-        scrollView.contentView.scroll(to: clampedScrollOrigin(origin))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-    }
-
-    internal func clampedScrollOrigin(_ origin: NSPoint) -> NSPoint {
-        let maximumY = max(0, currentLayout.documentSize.height - currentLayout.viewportSize.height)
-        let maximumX = max(0, currentLayout.documentSize.width - currentLayout.viewportSize.width)
-        return NSPoint(x: min(max(origin.x, 0), maximumX), y: min(max(origin.y, 0), maximumY))
     }
 
     internal func scrollBoundsDidChange() {
-        guard panelKind == .vertical else {
-            return
+        let previousRange = state.numbering.range
+        guard state.scroll(toOffset: scrollView.contentView.bounds.minY) else { return }
+        // Only the candidates that lose or gain a label look different.
+        for index in Set(previousRange).union(state.numbering.range) {
+            if let item = state.layout.item(for: index) {
+                renderer[index]?.content = state.content(of: item)
+            }
         }
-        let anchor = numberingAnchor(atOffset: scrollView.contentView.bounds.minY)
-        if anchor != verticalNumberingAnchor {
-            verticalNumberingAnchor = anchor
-            updateVerticalIndexLabels()
-        }
-    }
-
-    internal func updateVerticalIndexLabels() {
-        for view in renderer.itemViews {
-            let relative = view.candidateIndex - verticalNumberingAnchor
-            let isNumbered = relative >= 0 && relative < effectivePageSize
-            view.indexText =
-                isNumbered && keyLabels.indices.contains(relative)
-                ? keyLabels[relative].displayedText
-                : ""
-            view.showsIndexText = isNumbered
-        }
-    }
-
-    // A row takes the first label once the row above it is more than half scrolled away.
-    internal func numberingAnchor(atOffset offset: CGFloat) -> Int {
-        let metrics = self.metrics
-        let row = Int((max(0, offset) + metrics.itemHeight / 2) / metrics.rowPitch)
-        return min(row, max(candidates.count - 1, 0))
-    }
-
-    internal func screenFrame(containing point: NSPoint) -> NSRect {
-        NSScreen.screens.first(where: { $0.frame.contains(point) })?.visibleFrame
-            ?? NSScreen.main?.visibleFrame
-            ?? .zero
     }
 }

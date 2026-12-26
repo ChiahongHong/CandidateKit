@@ -20,19 +20,29 @@
 // WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 // OTHER DEALINGS IN THE SOFTWARE.
+import Foundation
 
-import AppKit
+/// The run of candidates that the key labels currently number. Drawing, key selection and
+/// VoiceOver all ask it, so a label always names the candidate that its key selects.
+internal struct CandidateNumbering {
+    var range: Range<Int>
+    var keyLabels: [CandidateKeyLabel]
 
-@MainActor
-@objc(CKHorizontalCandidateController)
-public final class HorizontalCandidateController: CandidateController {
-    @objc public init() {
-        var configuration = CandidateConfiguration.default
-        configuration.orientation = .horizontal
-        super.init(configuration: configuration)
+    func candidateIndex(atSlot slot: Int) -> Int? {
+        (0..<range.count).contains(slot) ? range.lowerBound + slot : nil
     }
 
-    public required init?(coder: NSCoder) {
-        nil
+    func candidateIndex(forKey key: Character) -> Int? {
+        keyLabels.firstIndex { $0.key.count == 1 && $0.key.first == key }
+            .flatMap(candidateIndex(atSlot:))
+    }
+
+    /// Nil when no label is shown beside the candidate.
+    func label(for candidateIndex: Int) -> String? {
+        let slot = candidateIndex - range.lowerBound
+        guard range.contains(candidateIndex), keyLabels.indices.contains(slot),
+            !keyLabels[slot].displayedText.isEmpty
+        else { return nil }
+        return keyLabels[slot].displayedText
     }
 }

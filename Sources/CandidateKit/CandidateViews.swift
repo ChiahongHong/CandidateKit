@@ -273,15 +273,8 @@ internal final class CandidateBackdropView: NSView {
 internal final class CandidateContentView: NSView {
     let titleView = NSTextField(labelWithString: "")
     let scrollView: NSScrollView
-    var headerHeight: CGFloat = 0
-    var padding: CGFloat = 0
-
-    var minimumHeaderWidth: CGFloat {
-        guard !titleView.stringValue.isEmpty else { return 0 }
-        // The cell includes text drawing insets that intrinsicContentSize can omit.
-        return ceil(titleView.cell?.cellSize.width ?? titleView.intrinsicContentSize.width)
-            + padding * 2
-    }
+    private var headerHeight: CGFloat = 0
+    private var padding: CGFloat = 0
 
     init(scrollView: NSScrollView) {
         self.scrollView = scrollView
@@ -294,14 +287,13 @@ internal final class CandidateContentView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(title: String, metrics: CandidateMetrics) {
-        titleView.stringValue = title
-        titleView.toolTip = title.isEmpty ? nil : title
-        titleView.font = .systemFont(
-            ofSize: metrics.scaledAuxiliary(CandidateStyle.Typography.titleSize))
-        padding = metrics.scaledAuxiliary(CandidateStyle.Spacing.titlePadding)
-        headerHeight = title.isEmpty ? 0 : ceil(titleView.intrinsicContentSize.height) + padding
-        titleView.isHidden = title.isEmpty
+    func configure(_ header: CandidateHeader) {
+        titleView.stringValue = header.title
+        titleView.toolTip = header.title.isEmpty ? nil : header.title
+        titleView.font = header.font
+        padding = header.padding
+        headerHeight = header.height
+        titleView.isHidden = header.title.isEmpty
         needsLayout = true
     }
 
@@ -321,7 +313,7 @@ internal final class CandidateCanvasView: NSView {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .list }
     override func accessibilityLabel() -> String? {
-        let title = candidateController?.tooltip ?? ""
+        let title = candidateController?.presentation.title ?? ""
         return title.isEmpty ? nil : title
     }
     override func accessibilityChildren() -> [Any]? {
@@ -330,7 +322,7 @@ internal final class CandidateCanvasView: NSView {
     override func accessibilityVisibleChildren() -> [Any]? {
         guard let controller = candidateController, controller.visible else { return [] }
         let elements = controller.accessibilityItems
-        return controller.currentLayout.items
+        return controller.state.layout.items
             .filter {
                 $0.frame.intersects(visibleRect) && elements.indices.contains($0.candidateIndex)
             }
@@ -384,53 +376,37 @@ internal final class CandidateCanvasView: NSView {
     }
 }
 
+/// The fonts and corner radius that every item in a panel shares.
+internal struct CandidateItemStyle: Equatable {
+    var candidateFont: NSFont
+    var indexFont: NSFont
+    var detailFont: NSFont
+    var cornerRadius: CGFloat
+}
+
+/// The texts of an item and where the layout placed them.
+internal struct CandidateItemContent: Equatable {
+    var candidate: String
+    var index: String?
+    var detail: String?
+    var rects: CandidateTextRects
+    var style: CandidateItemStyle
+}
+
 internal final class CandidateItemView: NSView {
     let candidateIndex: Int
-    @Invalidating(.display) var indexText = ""
-    @Invalidating(.display) var showsIndexText = false
+    var content: CandidateItemContent {
+        didSet { if content != oldValue { needsDisplay = true } }
+    }
     @Invalidating(.display) var selected = false
     @Invalidating(.display) var selectionColors = CandidateSelectionColors.system
     var onSelect: ((Int) -> Void)?
     var onConfirm: ((Int) -> Void)?
 
-    private let candidate: Candidate
-    private let metrics: CandidateMetrics
-    private let reservesIndexSlot: Bool
-    private let showsDetail: Bool
-    private let alignedCandidateWidth: CGFloat?
-
-    var detailText: String? {
-        guard showsDetail else { return nil }
-        if metrics.keyLabelDetailWidth != nil {
-            return showsIndexText && !indexText.isEmpty ? indexText : nil
-        }
-        return candidate.detail
-    }
-
-    init(
-        frame: NSRect,
-        candidate: Candidate,
-        candidateIndex: Int,
-        indexText: String,
-        showsIndexText: Bool,
-        selected: Bool,
-        selectionColors: CandidateSelectionColors,
-        metrics: CandidateMetrics,
-        reservesIndexSlot: Bool,
-        showsDetail: Bool,
-        alignedCandidateWidth: CGFloat?
-    ) {
-        self.candidate = candidate
+    init(candidateIndex: Int, content: CandidateItemContent) {
         self.candidateIndex = candidateIndex
-        self.indexText = indexText
-        self.showsIndexText = showsIndexText
-        self.selected = selected
-        self.selectionColors = selectionColors
-        self.metrics = metrics
-        self.reservesIndexSlot = reservesIndexSlot
-        self.showsDetail = showsDetail
-        self.alignedCandidateWidth = alignedCandidateWidth
-        super.init(frame: frame)
+        self.content = content
+        super.init(frame: .zero)
     }
 
     required init?(coder: NSCoder) {
@@ -454,7 +430,7 @@ internal final class CandidateItemView: NSView {
         if selected {
             selectionColors.background.setFill()
             let inset = CandidateStyle.Decoration.selectionInset
-            let radius = max(0, metrics.cornerRadius - inset)
+            let radius = max(0, content.style.cornerRadius - inset)
             NSBezierPath(
                 roundedRect: bounds.insetBy(dx: inset, dy: inset),
                 xRadius: radius,
@@ -462,70 +438,20 @@ internal final class CandidateItemView: NSView {
             ).fill()
         }
 
-        var x = metrics.leadingPadding
-        if reservesIndexSlot {
-            if showsIndexText && !indexText.isEmpty {
-                drawText(
-                    indexText,
-                    font: metrics.indexFont,
-                    color: selected ? selectionColors.foreground : .secondaryLabelColor,
-                    rect: NSRect(
-                        x: x,
-                        y: 0,
-                        width: metrics.indexSlotWidth,
-                        height: bounds.height
-                    ),
-                    alignment: .center
-                )
-            }
-            x += metrics.indexSlotWidth + metrics.indexCandidateGap
-        } else {
-            x = metrics.trailingPadding
-        }
-
-        let availableWidth = max(0, bounds.width - x - metrics.trailingPadding)
-        var candidateWidth = availableWidth
-        if let detail = detailText {
-            let intrinsicCandidateWidth = ceil(
-                metrics.width(of: candidate.displayString, font: metrics.candidateFont)
-            )
-            let desiredCandidateWidth = alignedCandidateWidth ?? intrinsicCandidateWidth
-            let detailTextWidth = ceil(metrics.width(of: detail, font: metrics.detailFont))
-            // The layout only reserves a short detail's own width, so reserve no more here.
-            let reservedDetailWidth = min(
-                detailTextWidth,
-                CandidateStyle.Layout.minimumDetailEm * metrics.candidateFont.pointSize)
-            candidateWidth = min(
-                desiredCandidateWidth,
-                max(0, availableWidth - metrics.candidateDetailGap - reservedDetailWidth)
-            )
-            let detailX = x + candidateWidth + metrics.candidateDetailGap
+        let secondaryColor = selected ? selectionColors.foreground : NSColor.secondaryLabelColor
+        if let index = content.index, let rect = content.rects.index {
             drawText(
-                detail,
-                font: metrics.detailFont,
-                color: selected ? selectionColors.foreground : .secondaryLabelColor,
-                rect: NSRect(
-                    x: detailX,
-                    y: 0,
-                    width: min(
-                        detailTextWidth,
-                        max(0, bounds.width - detailX - metrics.trailingPadding)
-                    ),
-                    height: bounds.height
-                )
-            )
+                index, font: content.style.indexFont, color: secondaryColor, rect: rect,
+                alignment: .center)
         }
-        // The system font draws lone CJK punctuation at half width, so center it by hand.
-        if candidate.displayString.count == 1 {
-            let fullWidth = metrics.width(of: "永", font: metrics.candidateFont)
-            let width = metrics.width(of: candidate.displayString, font: metrics.candidateFont)
-            x += max(0, (fullWidth - width) / 2)
+        if let detail = content.detail, let rect = content.rects.detail {
+            drawText(detail, font: content.style.detailFont, color: secondaryColor, rect: rect)
         }
         drawText(
-            candidate.displayString,
-            font: metrics.candidateFont,
+            content.candidate,
+            font: content.style.candidateFont,
             color: selected ? selectionColors.foreground : .labelColor,
-            rect: NSRect(x: x, y: 0, width: candidateWidth, height: bounds.height)
+            rect: content.rects.candidate
         )
         super.draw(dirtyRect)
     }

@@ -51,6 +51,10 @@ enum PreviewSample: String, CaseIterable {
         self == .plainAssociated || self == .numbers || self == .icu
     }
 
+    var keyDisplay: CandidateSelectionKeys.Display {
+        self == .associated ? .hidden : usesShiftedKeys ? .shifted : .leading
+    }
+
     var header: String {
         switch self {
         case .associated: "注音…"

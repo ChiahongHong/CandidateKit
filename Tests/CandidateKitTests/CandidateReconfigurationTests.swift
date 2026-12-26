@@ -13,19 +13,15 @@ final class CandidateReconfigurationTests: XCTestCase {
         for (orientation, expandable) in panels {
             let configuration = CandidateConfiguration(
                 orientation: orientation, allowsExpansion: expandable,
-                pageSize: 3, showsKeyLabelsAsDetails: true, animationDuration: 0)
-            let controller = CandidateController(configuration: configuration)
-            controller.keyLabels = ["1", "2", "3"].map {
-                CandidateKeyLabel(key: $0, displayedText: "⇧ " + $0)
-            }
-            controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 0)
-            controller.visible = true
-            defer { controller.visible = false }
+                keys: CandidateSelectionKeys("123", display: .shifted), animationDuration: 0)
+            let controller = CandidateController.showing(
+                uniformCandidates(30), configuration: configuration)
+            defer { controller.hide() }
             for size: CGFloat in [12, 16, 32] {
-                controller.candidateFont = .systemFont(ofSize: size)
+                controller.presentAgain { $0.candidateFont = .systemFont(ofSize: size) }
                 XCTAssertEqual(
-                    controller.metrics.indexSlotWidth,
-                    controller.metrics.indexFont.pointSize + 2)
+                    controller.state.metrics.indexSlotWidth,
+                    controller.state.metrics.indexFont.pointSize + 2)
                 for selection in [0, 2, 4, 10, 29] {
                     controller.selectedCandidateIndex = UInt(selection)
                     var hintedIndexes = Set<Int>()
@@ -34,11 +30,11 @@ final class CandidateReconfigurationTests: XCTestCase {
                         guard index != UInt.max else { continue }
                         hintedIndexes.insert(Int(index))
                         let view = try XCTUnwrap(controller.renderer[Int(index)])
-                        XCTAssertEqual(view.detailText, "⇧ \(slot + 1)")
+                        XCTAssertEqual(view.content.detail, "⇧ \(slot + 1)")
                     }
                     for view in controller.renderer.itemViews
                     where !hintedIndexes.contains(view.candidateIndex) {
-                        XCTAssertNil(view.detailText)
+                        XCTAssertNil(view.content.detail)
                     }
                 }
             }
@@ -55,16 +51,13 @@ final class CandidateReconfigurationTests: XCTestCase {
             configuration.orientation = orientation
             configuration.allowsExpansion = expandable
             configuration.animationDuration = 0
-            let controller = CandidateController(configuration: configuration)
-            controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 0)
-            controller.visible = true
-            defer { controller.visible = false }
+            let controller = CandidateController.showing(
+                uniformCandidates(30), configuration: configuration)
+            defer { controller.hide() }
 
             for keys in ["asdf", "123456789", "asdfzxcvb"] {
-                configuration.pageSize = keys.count
-                controller.apply(configuration: configuration)
-                controller.keyLabels = keys.map {
-                    CandidateKeyLabel(key: String($0), displayedText: String($0))
+                controller.presentAgain {
+                    $0.configuration.keys = CandidateSelectionKeys(keys)
                 }
                 controller.selectedCandidateIndex = 0
                 XCTAssertTrue(controller.showNextPage())
@@ -73,8 +66,7 @@ final class CandidateReconfigurationTests: XCTestCase {
                     let index = controller.candidateIndexAtKeyLabelIndex(UInt(offset))
                     guard index != UInt.max else { continue }
                     let view = try XCTUnwrap(controller.renderer[Int(index)])
-                    XCTAssertEqual(view.indexText, label)
-                    XCTAssertTrue(view.showsIndexText)
+                    XCTAssertEqual(view.content.index, label)
                     var confirmedIndex: Int?
                     controller.onConfirmation = { index, _ in confirmedIndex = index }
                     XCTAssertTrue(
@@ -86,91 +78,66 @@ final class CandidateReconfigurationTests: XCTestCase {
     }
 
     func testReplacementPublishesOnlyTheFinalSelectionAndLayout() throws {
-        let controller = VerticalCandidateController()
-        controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 20)
-        controller.visible = true
-        defer { controller.visible = false }
+        let controller = CandidateController.showing(
+            uniformCandidates(30), selecting: 20,
+            configuration: CandidateConfiguration(orientation: .vertical))
+        defer { controller.hide() }
         var selections: [Int] = []
         controller.onSelectionChange = { [weak controller] index, candidate in
             guard let controller else { return }
             selections.append(index)
             XCTAssertEqual(index, 23)
-            XCTAssertTrue(candidate === controller.candidates[index])
+            XCTAssertTrue(candidate === controller.presentation.candidates[index])
             XCTAssertTrue(
                 controller.scrollView.documentVisibleRect.intersects(
-                    controller.currentLayout.item(for: index)!.frame))
+                    controller.state.layout.item(for: index)!.frame))
         }
-        controller.replaceCandidates(uniformCandidates(24), initialSelectedIndex: 23)
+        controller.presentAgain {
+            $0.candidates = uniformCandidates(24)
+            $0.selectedIndex = 23
+        }
         XCTAssertEqual(selections, [23])
-        XCTAssertEqual(controller.candidates.count, 24)
+        XCTAssertEqual(controller.presentation.candidates.count, 24)
     }
 
-    func testHiddenPanelMigrationPreservesSelectionAndVisibility() throws {
-        let controller = CandidateController()
-        controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 12)
-        var configuration = CandidateConfiguration.default
-        configuration.orientation = .vertical
-        configuration.allowsExpansion = false
+    func testEachPresentationReplacesEverythingFromTheOneBefore() throws {
+        let controller = CandidateController.showing(
+            uniformCandidates(30), selecting: 12, title: "提示",
+            configuration: CandidateConfiguration(orientation: .vertical, animationDuration: 0),
+            fontSize: 24)
+        defer { controller.hide() }
+        XCTAssertTrue(controller.state.isExpanded)
+        XCTAssertGreaterThan(controller.state.layout.headerHeight, 0)
+        XCTAssertEqual(controller.state.metrics.itemHeight, 42)
+        XCTAssertEqual(controller.window?.frame.size, controller.state.layout.windowSize)
 
-        controller.apply(configuration: configuration)
-
-        XCTAssertEqual(controller.panelKind, .vertical)
-        XCTAssertEqual(controller.selectionIndex, 12)
-        XCTAssertFalse(controller.visible)
-    }
-
-    func testHiddenChangesApplyWhenShown() throws {
-        let bounds = try XCTUnwrap(NSScreen.main?.visibleFrame)
-        let controller = CandidateController()
-        controller.replaceCandidates(uniformCandidates(5), initialSelectedIndex: 0)
-        controller.tooltip = "提示"
-        controller.candidateFont = .systemFont(ofSize: 24)
-        XCTAssertTrue(controller.currentLayout.items.isEmpty)
-
-        controller.show(near: NSRect(x: bounds.midX, y: bounds.midY, width: 10, height: 20))
-        defer { controller.visible = false }
-
-        XCTAssertEqual(controller.currentLayout.items.count, 5)
-        XCTAssertGreaterThan(controller.currentLayout.headerHeight, 0)
-        XCTAssertEqual(
-            controller.currentLayout.items.first?.frame.height, controller.metrics.itemHeight)
-        XCTAssertEqual(controller.window?.frame.size, controller.currentLayout.windowSize)
-    }
-
-    func testLayoutConfigurationAndPublicFontPropertiesRecomputeGeometry() {
-        let controller = CandidateController()
-        controller.replaceCandidates(uniformCandidates(80), initialSelectedIndex: 0)
-        controller.centerOnMainScreen()
-        controller.visible = true
-        defer { controller.visible = false }
-        let originalItemHeight = controller.metrics.itemHeight
-        controller.candidateFont = .systemFont(ofSize: 20)
-        XCTAssertGreaterThan(controller.metrics.itemHeight, originalItemHeight)
-        XCTAssertEqual(
-            controller.currentLayout.items.first?.frame.height, controller.metrics.itemHeight)
-
-        controller.keyLabels = []
-        XCTAssertTrue(controller.currentLayout.items.allSatisfy { !$0.showsIndexText })
-
-        var configuration = controller.configuration
-        configuration.pageSize = 3
+        var configuration = CandidateConfiguration(
+            keys: CandidateSelectionKeys("abc", display: .hidden))
         configuration.handlesIndexLabelKeys = false
-        controller.apply(configuration: configuration)
+        controller.present(
+            CandidatePresentation(
+                candidates: uniformCandidates(5), configuration: configuration,
+                candidateFont: .systemFont(ofSize: 20)),
+            at: .mainScreenCenter)
 
-        XCTAssertEqual(controller.configuration, configuration)
-        XCTAssertEqual(controller.metrics.itemHeight, 35)
-        XCTAssertEqual(controller.currentLayout.windowSize, controller.window?.frame.size)
+        XCTAssertEqual(controller.presentation.configuration, configuration)
+        XCTAssertEqual(controller.state.selection, 0)
+        XCTAssertFalse(controller.state.isExpanded)
+        XCTAssertEqual(controller.state.layout.headerHeight, 0)
+        XCTAssertEqual(controller.state.layout.items.count, 3)
+        XCTAssertEqual(controller.state.layout.items.first?.frame.height, 35)
+        XCTAssertTrue(controller.keyLabels.isEmpty)
+        XCTAssertTrue(controller.renderer.itemViews.allSatisfy { $0.content.index == nil })
+        XCTAssertEqual(controller.window?.frame.size, controller.state.layout.windowSize)
     }
 
     func testVerticalScrollerStyleChangeKeepsSelectionVisible() {
         var configuration = CandidateConfiguration.default
         configuration.orientation = .vertical
         configuration.allowsExpansion = false
-        let controller = CandidateController(configuration: configuration)
-        controller.replaceCandidates(uniformCandidates(40), initialSelectedIndex: 20)
-        controller.centerOnMainScreen()
-        controller.visible = true
-        defer { controller.visible = false }
+        let controller = CandidateController.showing(
+            uniformCandidates(40), selecting: 20, configuration: configuration)
+        defer { controller.hide() }
         controller.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 100))
         let targetStyle: NSScroller.Style =
             controller.scrollView.scrollerStyle == .overlay ? .legacy : .overlay
@@ -178,35 +145,33 @@ final class CandidateReconfigurationTests: XCTestCase {
         controller.handlePreferredScrollerStyleChange(to: targetStyle)
 
         XCTAssertEqual(controller.scrollView.scrollerStyle, targetStyle)
-        XCTAssertEqual(controller.selectionIndex, 20)
-        let selectedItem = controller.currentLayout.item(for: 20)!
+        XCTAssertEqual(controller.state.selection, 20)
+        let selectedItem = controller.state.layout.item(for: 20)!
         XCTAssertTrue(controller.scrollView.documentVisibleRect.contains(selectedItem.frame))
     }
 
     func testLongMenuTitleFitsWhenScreenHasRoom() throws {
         for orientation in [CandidateOrientation.horizontal, .vertical] {
             let configuration = CandidateConfiguration(orientation: orientation)
-            let controller = CandidateController(configuration: configuration)
-            controller.replaceCandidates(
+            let controller = CandidateController.showing(
                 [Candidate(displayString: "增加權重"), Candidate(displayString: "取消")],
-                initialSelectedIndex: 0)
-            controller.centerOnMainScreen()
-            controller.visible = true
-            defer { controller.visible = false }
-            controller.tooltip = "您想要提升 \"舊家\" 這個詞彙的權重嗎？"
+                title: "您想要提升 \"舊家\" 這個詞彙的權重嗎？", configuration: configuration)
+            defer { controller.hide() }
             for fontSize: CGFloat in [16, 24, 32] {
-                controller.candidateFont = .systemFont(ofSize: fontSize)
+                controller.presentAgain { $0.candidateFont = .systemFont(ofSize: fontSize) }
                 controller.backdropView.layoutSubtreeIfNeeded()
                 let title = controller.contentView.titleView
                 let cell = try XCTUnwrap(title.cell)
                 XCTAssertLessThan(
-                    controller.contentView.minimumHeaderWidth, controller.layoutAvailableWidth)
+                    controller.state.header.minimumWidth,
+                    controller.state.environment.availableSize.width)
                 XCTAssertGreaterThanOrEqual(title.frame.width, cell.cellSize.width)
                 XCTAssertTrue(cell.expansionFrame(withFrame: title.bounds, in: title).isEmpty)
             }
-            controller.tooltip = String(repeating: "提示", count: 200)
+            controller.presentAgain { $0.title = String(repeating: "提示", count: 200) }
             XCTAssertLessThanOrEqual(
-                controller.currentLayout.windowSize.width, controller.layoutAvailableWidth)
+                controller.state.layout.windowSize.width,
+                controller.state.environment.availableSize.width)
         }
     }
 
@@ -220,20 +185,19 @@ final class CandidateReconfigurationTests: XCTestCase {
             configuration.orientation = orientation
             configuration.allowsExpansion = expandable
             configuration.animationDuration = 0
-            let controller = CandidateController(configuration: configuration)
-            controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 0)
-            controller.visible = true
-            defer { controller.visible = false }
-            let initialSize = controller.currentLayout.windowSize
-            controller.tooltip = "聯想詞"
+            let controller = CandidateController.showing(
+                uniformCandidates(30), configuration: configuration)
+            defer { controller.hide() }
+            let initialSize = controller.state.layout.windowSize
+            controller.presentAgain { $0.title = "聯想詞" }
             controller.backdropView.layoutSubtreeIfNeeded()
 
             XCTAssertEqual(controller.contentView.titleView.stringValue, "聯想詞")
             XCTAssertFalse(controller.contentView.titleView.isHidden)
-            XCTAssertGreaterThan(controller.currentLayout.headerHeight, 0)
-            XCTAssertEqual(controller.currentLayout.viewportSize.height, initialSize.height)
+            XCTAssertGreaterThan(controller.state.layout.headerHeight, 0)
+            XCTAssertEqual(controller.state.layout.viewportSize.height, initialSize.height)
             XCTAssertEqual(
-                controller.scrollView.frame.maxY, controller.currentLayout.viewportSize.height)
+                controller.scrollView.frame.maxY, controller.state.layout.viewportSize.height)
             XCTAssertGreaterThanOrEqual(
                 controller.contentView.titleView.frame.minY, controller.scrollView.frame.maxY)
             XCTAssertTrue(
@@ -242,23 +206,23 @@ final class CandidateReconfigurationTests: XCTestCase {
             controller.selectedCandidateIndex = 29
             controller.finishFrameTransition()
             controller.backdropView.layoutSubtreeIfNeeded()
-            let last = try XCTUnwrap(controller.currentLayout.item(for: 29))
+            let last = try XCTUnwrap(controller.state.layout.item(for: 29))
             XCTAssertTrue(controller.scrollView.documentVisibleRect.intersects(last.frame))
             XCTAssertEqual(
-                controller.currentLayout.viewportSize.height,
+                controller.state.layout.viewportSize.height,
                 controller.scrollView.frame.height)
-            if controller.currentLayout.hasVerticalScroller {
+            if controller.state.layout.hasVerticalScroller {
                 XCTAssertEqual(
                     controller.scrollView.documentVisibleRect.maxY, last.frame.maxY,
                     accuracy: 1)
             }
 
             controller.selectedCandidateIndex = 0
-            if controller.isExpanded { XCTAssertTrue(controller.navigate(.left)) }
+            if controller.state.isExpanded { XCTAssertTrue(controller.navigate(.left)) }
             controller.finishFrameTransition()
-            controller.tooltip = ""
+            controller.presentAgain { $0.title = "" }
             XCTAssertTrue(controller.contentView.titleView.isHidden)
-            XCTAssertEqual(controller.currentLayout.windowSize.height, initialSize.height)
+            XCTAssertEqual(controller.state.layout.windowSize.height, initialSize.height)
         }
     }
 

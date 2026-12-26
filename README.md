@@ -20,31 +20,33 @@ link the `CandidateKit` library product to the application target. Import
 
 ## Usage
 
-Use `VerticalCandidateController` or `HorizontalCandidateController` and provide
-the candidates through a `CandidateControllerDelegate`:
+Describe what the window shows with a `CandidatePresentation`, then present it
+near the text that it belongs to:
 
 ```swift
 import AppKit
 import CandidateKit
 
 @MainActor
-final class ExampleCandidates: NSObject, CandidateControllerDelegate {
-    private let candidates = ["小麥注音", "注音", "因"]
+final class ExampleHost: NSObject, CandidateControllerDelegate {
+    private let words = ["小麥注音", "注音", "因"]
+    private let controller = CandidateController()
 
-    func candidateCountForController(_ controller: CandidateController) -> UInt {
-        UInt(candidates.count)
+    func showCandidates(near text: NSRect) {
+        controller.delegate = self
+        controller.present(
+            CandidatePresentation(
+                candidates: words.map { Candidate(displayString: $0) },
+                configuration: CandidateConfiguration(
+                    orientation: .vertical, keys: CandidateSelectionKeys("123"))),
+            at: .near(CandidateAnchor(rect: text)))
     }
 
     func candidateController(
-        _ controller: CandidateController, candidateAtIndex index: UInt
-    ) -> String {
-        candidates[Int(index)]
-    }
-
-    func candidateController(
-        _ controller: CandidateController, detailAtIndex index: UInt
-    ) -> String? {
-        nil
+        _ controller: CandidateController, didSelectCandidateAtIndex index: UInt
+    ) {
+        print(words[Int(index)])
+        controller.hide()
     }
 
     func candidateController(
@@ -54,38 +56,22 @@ final class ExampleCandidates: NSObject, CandidateControllerDelegate {
     ) -> String? {
         nil
     }
-
-    func candidateController(
-        _ controller: CandidateController, didSelectCandidateAtIndex index: UInt
-    ) {
-        print(candidates[Int(index)])
-    }
-}
-
-@MainActor
-final class ExampleHost {
-    private let candidates = ExampleCandidates()
-    let controller = VerticalCandidateController()
-
-    func showCandidates(near anchor: NSRect) {
-        controller.delegate = candidates
-        controller.keyLabels = ["1", "2", "3"].map {
-            CandidateKeyLabel(key: $0, displayedText: $0)
-        }
-        controller.reloadData()
-        controller.show(near: anchor)
-    }
 }
 ```
 
 Keep the delegate alive for as long as the window is used. Its reference in the
-controller is weak. Call `reloadData()` again whenever the candidate data
-changes. `detailAtIndex` and `requestExplanationFor` can return `nil` when no
-detail or explanation is available.
+controller is weak. `requestExplanationFor` supplies the text that VoiceOver
+speaks for a candidate, and can return `nil` when there is none.
 
-Configure fonts, selection labels, orientation, and expansion through the
-controller's properties and `configuration`. Hosts can pass eligible key events
-to `handleKeyEvent(_:)` or use the navigation methods directly.
+Call `present(_:at:)` again whenever anything changes. Each presentation
+replaces the one before it, including the selection, so set `selectedIndex` to
+keep a selection. The presentation also holds the title, the fonts, and the
+client's appearance. `move(to:)` moves the window without changing its content.
+
+`CandidateSelectionKeys` holds the keys and how they are shown: in a column
+before the candidates, after each candidate with a Shift symbol, or not at all.
+A page holds at most one candidate per key. Hosts can pass eligible key events to
+`handleKeyEvent(_:)` or use the navigation methods directly.
 
 ## Preview and tests
 
@@ -158,8 +144,9 @@ These samples supply demonstration data, not input-method conversion logic.
 
 The preview provides four menus in addition to its application menu. Choice
 submenus mark the current setting with a checkmark. Changing orientation,
-display mode, or font size preserves the active sample and its selection-key
-hints.
+display mode, font size, or theme preserves the active sample, its selection,
+and its selection-key hints. An expanded window collapses unless its selection
+lies beyond the first column.
 
 | Menu | Controls |
 | --- | --- |

@@ -27,6 +27,7 @@ import AppKit
 @MainActor
 final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let controller = CandidateController()
+    private var presentation = CandidatePresentation(candidates: [])
     private var eventMonitor: Any?
     private var keyReceiverWindow: NSWindow?
     private var previewAppearance: NSAppearance?
@@ -76,64 +77,55 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     @objc private func selectOrientation(_ sender: NSMenuItem) {
-        var configuration = controller.configuration
-        configuration.orientation = sender.tag == 0 ? .horizontal : .vertical
-        apply(configuration)
+        presentation.configuration.orientation = sender.tag == 0 ? .horizontal : .vertical
+        presentAgain()
     }
 
     @objc private func selectDisplayMode(_ sender: NSMenuItem) {
-        var configuration = controller.configuration
-        configuration.allowsExpansion = sender.tag == 0
-        apply(configuration)
+        presentation.configuration.allowsExpansion = sender.tag == 0
+        presentAgain()
     }
 
     @objc private func selectFontSize(_ sender: NSMenuItem) {
-        controller.candidateFont = .systemFont(ofSize: fontSizes[sender.tag])
-        centerCandidateWindow()
-        reportCandidateWindow()
+        presentation.candidateFont = .systemFont(ofSize: fontSizes[sender.tag])
+        presentAgain()
     }
 
     @objc private func selectKeys(_ sender: NSMenuItem) {
         selectionKeys = keySets[sender.tag]
-        reloadSample()
+        presentSample()
     }
 
     @objc private func selectSample(_ sender: NSMenuItem) {
         sample = PreviewSample.allCases[sender.tag]
-        reloadSample()
+        presentSample()
     }
 
-    private func apply(_ configuration: CandidateConfiguration) {
-        controller.apply(configuration: configuration)
-        centerCandidateWindow()
-        controller.visible = true
-        reportCandidateWindow()
+    private func presentSample(selectedIndex: Int = 0) {
+        presentation.candidates = sample.entries
+        presentation.selectedIndex = selectedIndex
+        presentation.title = sample.header
+        presentation.configuration.keys = CandidateSelectionKeys(
+            selectionKeys, display: sample.keyDisplay)
+        presentation.configuration.handlesIndexLabelKeys = !sample.usesShiftedKeys
+        present()
     }
 
-    private func reloadSample(initialSelectedIndex: Int = 0) {
-        var configuration = controller.configuration
-        configuration.pageSize = selectionKeys.count
-        configuration.showsKeyLabelsAsDetails = sample.usesShiftedKeys
-        configuration.handlesIndexLabelKeys = !sample.usesShiftedKeys
-        controller.tooltip = sample.header
-        controller.apply(configuration: configuration)
-        controller.replaceCandidates(sample.entries, initialSelectedIndex: initialSelectedIndex)
-        controller.keyLabels =
-            sample == .associated
-            ? []
-            : selectionKeys.map {
-                CandidateKeyLabel(
-                    key: String($0),
-                    displayedText: sample.usesShiftedKeys ? "⇧ \($0)" : String($0))
-            }
-        centerCandidateWindow()
-        controller.visible = true
+    // Applies a changed setting without losing the selection.
+    private func presentAgain() {
+        presentation.selectedIndex = Int(clamping: controller.selectedCandidateIndex)
+        present()
+    }
+
+    private func present() {
+        placementDebugOverlay.hide()
+        controller.present(presentation, at: .mainScreenCenter)
         reportCandidateWindow()
     }
 
     @objc private func centerCandidateWindow() {
         placementDebugOverlay.hide()
-        controller.centerOnMainScreen()
+        controller.move(to: .mainScreenCenter)
     }
 
     @objc private func showAboveAnchor() {
@@ -175,7 +167,9 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
             sender.tag == 0
             ? nil
             : NSAppearance(named: sender.tag == 1 ? .aqua : .darkAqua)
-        synchronizePreviewTheme()
+        updateClientTheme()
+        presentAgain()
+        accentPreview.refresh()
     }
 
     @objc private func selectBackground(_ sender: NSMenuItem) { showBackground(sender.tag) }
@@ -207,20 +201,20 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
 
     private var previewScreen: NSScreen? { controller.window?.screen ?? NSScreen.main }
 
-    private func synchronizePreviewTheme() {
-        controller.synchronizeTheme(
-            clientAppearance: previewAppearance ?? NSApp.effectiveAppearance,
-            clientBundleIdentifier: Bundle.main.bundleIdentifier)
-        accentPreview.refresh()
+    private func updateClientTheme() {
+        presentation.clientAppearance = previewAppearance ?? NSApp.effectiveAppearance
+        presentation.clientBundleIdentifier = Bundle.main.bundleIdentifier
     }
 
     private func showDebugPlacement(
         shortcut: String, title: String, anchor: NSRect, composition: NSRect?, screen: NSScreen
     ) {
         guard let candidateWindow = controller.window else { return }
-        controller.show(
-            near: anchor, compositionLeadingX: composition?.minX,
-            compositionTrailingXProvider: composition.map { rect in { rect.maxX } })
+        controller.move(
+            to: .near(
+                CandidateAnchor(
+                    rect: anchor, compositionLeadingX: composition?.minX,
+                    compositionTrailingX: composition.map { rect in { rect.maxX } })))
         guard let placementSide = controller.placementSide else { return }
         placementDebugOverlay.show(
             scenario: PlacementDebugOverlayController.Scenario(
@@ -235,7 +229,7 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
         print(
             "Candidate window number: \(window.windowNumber), frame: \(window.frame), "
                 + "visible: \(window.isVisible), scale: \(window.backingScaleFactor), "
-                + "font size: \(controller.candidateFont.pointSize), sample: \(sample.rawValue)")
+                + "font size: \(presentation.candidateFont.pointSize), sample: \(sample.rawValue)")
     }
 
     private func installKeyReceiverWindow() {
@@ -298,23 +292,24 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
         } else if arguments.contains("--light") {
             previewAppearance = NSAppearance(named: .aqua)
         }
-        var configuration = controller.configuration
-        configuration.orientation = arguments.contains("--vertical") ? .vertical : .horizontal
-        configuration.allowsExpansion = !arguments.contains("--paged")
+        presentation.configuration.orientation =
+            arguments.contains("--vertical") ? .vertical : .horizontal
+        presentation.configuration.allowsExpansion = !arguments.contains("--paged")
         if let value = arguments.first(where: { $0.hasPrefix("--font-size=") }),
             let size = Double(value.dropFirst("--font-size=".count)),
             fontSizes.contains(CGFloat(size))
         {
-            controller.candidateFont = .systemFont(ofSize: CGFloat(size))
+            presentation.candidateFont = .systemFont(ofSize: CGFloat(size))
         }
-        controller.apply(configuration: configuration)
-        synchronizePreviewTheme()
-        reloadSample(
-            initialSelectedIndex: arguments.contains("--last") ? sample.entries.count - 1 : 0)
-        if arguments.contains("--expanded"), configuration.orientation == .vertical {
+        updateClientTheme()
+        presentSample(selectedIndex: arguments.contains("--last") ? sample.entries.count - 1 : 0)
+        if arguments.contains("--tooltip") {
+            presentation.title = "聯想詞"
+            presentAgain()
+        }
+        if arguments.contains("--expanded"), presentation.configuration.orientation == .vertical {
             _ = controller.navigate(.right)
         }
-        if arguments.contains("--tooltip") { controller.tooltip = "聯想詞" }
         if arguments.contains("--black-background") { showBackground(2) }
         if arguments.contains("--accent") { showAccentPreview() }
     }
@@ -323,11 +318,11 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
         let selected: Bool
         switch item.action {
         case #selector(selectOrientation):
-            selected = item.tag == (controller.configuration.orientation == .horizontal ? 0 : 1)
+            selected = item.tag == (presentation.configuration.orientation == .horizontal ? 0 : 1)
         case #selector(selectDisplayMode):
-            selected = item.tag == (controller.configuration.allowsExpansion ? 0 : 1)
+            selected = item.tag == (presentation.configuration.allowsExpansion ? 0 : 1)
         case #selector(selectFontSize):
-            selected = fontSizes[item.tag] == controller.candidateFont.pointSize
+            selected = fontSizes[item.tag] == presentation.candidateFont.pointSize
         case #selector(selectKeys): selected = keySets[item.tag] == selectionKeys
         case #selector(selectSample): selected = PreviewSample.allCases[item.tag] == sample
         case #selector(selectAppearance):
@@ -339,7 +334,7 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
         }
         item.state = selected ? .on : .off
         if item.action == #selector(selectDisplayMode), item.tag == 0 {
-            return controller.configuration.orientation == .vertical
+            return presentation.configuration.orientation == .vertical
         }
         return true
     }

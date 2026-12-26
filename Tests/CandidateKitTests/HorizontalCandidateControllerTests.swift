@@ -21,12 +21,43 @@ final class HorizontalCandidateControllerTests: XCTestCase {
         XCTAssertEqual(metrics.baseCellWidth(showsIndexColumn: true), 42)
     }
 
+    func testNarrowCandidatesKeepTheirDetailInPlaceAndCenterInTheSlot() throws {
+        let unlabeled = CandidateConfiguration(
+            keys: CandidateSelectionKeys("123456789", display: .hidden))
+        for fontSize: CGFloat in [16, 24] {
+            let metrics = CandidateMetrics(
+                requestedCandidateFont: .systemFont(ofSize: fontSize),
+                requestedIndexFont: .systemFont(ofSize: fontSize))
+            func item(_ text: String) throws -> CandidateLayoutItem {
+                let pages = HorizontalCandidateLayoutEngine.pages(
+                    candidates: [Candidate(displayString: text, detail: "⇧ ⏎")],
+                    configuration: unlabeled, metrics: metrics)
+                return try XCTUnwrap(pages.first?.items.first)
+            }
+            let fullWidth = try item("永")
+            let fullWidthDetail = try XCTUnwrap(fullWidth.textRects.detail)
+            // The detail ends one trailing padding before the edge, so no space is left over.
+            XCTAssertEqual(
+                fullWidth.frame.width - fullWidthDetail.maxX, metrics.trailingPadding)
+            for text in ["，", "「", "1", "а"] {
+                let narrow = try item(text)
+                XCTAssertEqual(narrow.frame, fullWidth.frame, text)
+                XCTAssertEqual(narrow.textRects.detail, fullWidthDetail, text)
+                let narrowWidth = CandidateMetrics.textWidth(text, font: metrics.candidateFont)
+                let glyphWidth = CandidateMetrics.textWidth("永", font: metrics.candidateFont)
+                XCTAssertEqual(
+                    narrow.textRects.candidate.minX + narrowWidth / 2,
+                    fullWidth.textRects.candidate.minX + glyphWidth / 2, accuracy: 0.001, text)
+            }
+        }
+    }
+
     func testEmptyIndexLabelsRemoveTheReservedColumn() {
         let candidates = (0..<9).map { _ in Candidate(displayString: "永") }
         let pages = HorizontalCandidateLayoutEngine.pages(
             candidates: candidates,
-            keyLabels: [],
-            configuration: .default,
+            configuration: CandidateConfiguration(
+                keys: CandidateSelectionKeys("123456789", display: .hidden)),
             metrics: defaultMetrics
         )
 
@@ -39,7 +70,6 @@ final class HorizontalCandidateControllerTests: XCTestCase {
         let candidates = [Candidate(displayString: String(repeating: "永", count: 100))]
         let pages = HorizontalCandidateLayoutEngine.pages(
             candidates: candidates,
-            keyLabels: defaultKeyLabels,
             configuration: .default,
             metrics: defaultMetrics,
             maximumWidth: 1024
@@ -54,7 +84,7 @@ final class HorizontalCandidateControllerTests: XCTestCase {
         let candidate = Candidate(displayString: String(repeating: "永", count: 40))
         let metrics = defaultMetrics
         let pages = HorizontalCandidateLayoutEngine.pages(
-            candidates: [candidate], keyLabels: defaultKeyLabels, configuration: .default,
+            candidates: [candidate], configuration: .default,
             metrics: metrics, maximumWidth: 1024)
         let item = try XCTUnwrap(pages.first?.items.first)
         XCTAssertEqual(
@@ -72,8 +102,8 @@ final class HorizontalCandidateControllerTests: XCTestCase {
         }
         for availableWidth in [320, 1024, firstEightWidth, 1920] {
             let pages = HorizontalCandidateLayoutEngine.pages(
-                candidates: candidates, keyLabels: defaultKeyLabels,
-                configuration: configuration, metrics: metrics, maximumWidth: availableWidth)
+                candidates: candidates, configuration: configuration, metrics: metrics,
+                maximumWidth: availableWidth)
             XCTAssertEqual(pages.flatMap(\.candidateIndexes), Array(candidates.indices))
             if availableWidth == firstEightWidth {
                 XCTAssertEqual(pages[0].items.count, 8)
@@ -81,9 +111,8 @@ final class HorizontalCandidateControllerTests: XCTestCase {
             }
             for pageIndex in pages.indices {
                 let layout = HorizontalCandidateLayoutEngine.layout(
-                    pages: pages, pageIndex: pageIndex, keyLabels: defaultKeyLabels,
-                    metrics: metrics)
-                XCTAssertLessThanOrEqual(layout.items.count, configuration.pageSize)
+                    pages: pages, pageIndex: pageIndex, metrics: metrics)
+                XCTAssertLessThanOrEqual(layout.items.count, configuration.keys.pageSize)
                 XCTAssertLessThanOrEqual(layout.windowSize.width, availableWidth)
                 XCTAssertEqual(layout.windowSize.width, try XCTUnwrap(layout.items.last).frame.maxX)
                 XCTAssertEqual(layout.documentSize.width, layout.windowSize.width)
@@ -98,32 +127,29 @@ final class HorizontalCandidateControllerTests: XCTestCase {
     func testPagesHonorConfiguredSelectionKeyCount() throws {
         for keys in ["asdf", "123456789", "123456789abcdef"] {
             let configuration = CandidateConfiguration(
-                pageSize: keys.count, animationDuration: 0)
-            let controller = CandidateController(configuration: configuration)
-            controller.keyLabels = keys.map {
-                CandidateKeyLabel(key: String($0), displayedText: String($0))
-            }
+                keys: CandidateSelectionKeys(keys), animationDuration: 0)
             let candidates = (0..<(keys.count * 2 + 1)).map {
                 Candidate(displayString: String(repeating: "字", count: $0 % 4 + 1))
             }
-            controller.replaceCandidates(candidates, initialSelectedIndex: 2)
-            controller.visible = true
-            defer { controller.visible = false }
+            let controller = CandidateController.showing(
+                candidates, selecting: 2, configuration: configuration)
+            defer { controller.hide() }
             for page in 0..<3 {
                 let start = page * keys.count
                 let indexes = Array(start..<min(start + keys.count, candidates.count))
-                XCTAssertEqual(controller.currentLayout.items.map(\.candidateIndex), indexes)
-                let naturalWidth = try XCTUnwrap(controller.currentLayout.items.last).frame.maxX
-                XCTAssertEqual(controller.currentLayout.windowSize.width, naturalWidth)
+                XCTAssertEqual(controller.state.layout.items.map(\.candidateIndex), indexes)
+                let naturalWidth = try XCTUnwrap(controller.state.layout.items.last).frame.maxX
+                XCTAssertEqual(controller.state.layout.windowSize.width, naturalWidth)
                 XCTAssertEqual(
                     try XCTUnwrap(controller.window).frame.width, naturalWidth, accuracy: 1)
                 for (slot, index) in indexes.enumerated() {
                     XCTAssertEqual(
                         controller.candidateIndexAtKeyLabelIndex(UInt(slot)), UInt(index))
-                    let item = try XCTUnwrap(controller.currentLayout.item(for: index))
-                    XCTAssertEqual(item.indexText, String(Array(keys)[slot]))
+                    let item = try XCTUnwrap(controller.state.layout.item(for: index))
+                    XCTAssertEqual(
+                        controller.renderer[index]?.content.index, String(Array(keys)[slot]))
                     XCTAssertLessThanOrEqual(
-                        item.frame.maxX, controller.currentLayout.windowSize.width)
+                        item.frame.maxX, controller.state.layout.windowSize.width)
                 }
                 if page < 2 { XCTAssertTrue(controller.showNextPage()) }
             }
@@ -133,21 +159,19 @@ final class HorizontalCandidateControllerTests: XCTestCase {
     }
 
     func testPagedNavigationSelectsFirstCandidateOfEachPage() {
-        let controller = HorizontalCandidateController()
-        controller.replaceCandidates(screenshotCandidates, initialSelectedIndex: 6)
-        controller.visible = true
-        defer { controller.visible = false }
+        let controller = CandidateController.showing(screenshotCandidates, selecting: 6)
+        defer { controller.hide() }
 
-        XCTAssertEqual(controller.candidates[controller.selectionIndex].displayString, "殷")
+        XCTAssertEqual(screenshotCandidates[controller.state.selection].displayString, "殷")
         XCTAssertTrue(controller.navigate(.down))
-        XCTAssertEqual(controller.currentLayout.items.first?.candidateIndex, 9)
-        XCTAssertEqual(controller.selectionIndex, 9)
-        XCTAssertEqual(controller.candidates[controller.selectionIndex].displayString, "氤")
-        XCTAssertEqual(controller.currentLayout.item(for: 9)?.indexText, "1")
+        XCTAssertEqual(controller.state.layout.items.first?.candidateIndex, 9)
+        XCTAssertEqual(controller.state.selection, 9)
+        XCTAssertEqual(screenshotCandidates[controller.state.selection].displayString, "氤")
+        XCTAssertEqual(controller.renderer[9]?.content.index, "1")
 
         XCTAssertTrue(controller.navigate(.up))
-        XCTAssertEqual(controller.currentLayout.items.first?.candidateIndex, 0)
-        XCTAssertEqual(controller.selectionIndex, 0)
+        XCTAssertEqual(controller.state.layout.items.first?.candidateIndex, 0)
+        XCTAssertEqual(controller.state.selection, 0)
     }
 
     private var defaultMetrics: CandidateMetrics {
@@ -155,11 +179,5 @@ final class HorizontalCandidateControllerTests: XCTestCase {
             requestedCandidateFont: .systemFont(ofSize: 16),
             requestedIndexFont: .systemFont(ofSize: 8)
         )
-    }
-
-    private var defaultKeyLabels: [CandidateKeyLabel] {
-        "1234567890".map {
-            CandidateKeyLabel(key: String($0), displayedText: String($0))
-        }
     }
 }

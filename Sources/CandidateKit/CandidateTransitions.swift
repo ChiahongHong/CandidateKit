@@ -32,103 +32,154 @@ public enum CandidatePlacementSide: Int, Sendable {
     case right
 }
 
-internal struct CandidateScreenGeometry: Equatable {
-    var frame: NSRect
-    var visibleFrame: NSRect
+// AppKit asks the window server for a visible frame and for the main screen, and every redraw
+// needs a screen. Both are evaluated only when they are needed.
+internal struct CandidateScreenGeometry {
+    let frame: NSRect
+    private let resolveVisibleFrame: () -> NSRect
+    var visibleFrame: NSRect { resolveVisibleFrame() }
+
+    init(frame: NSRect, visibleFrame: @autoclosure @escaping () -> NSRect) {
+        self.frame = frame
+        resolveVisibleFrame = visibleFrame
+    }
 }
 
-internal struct CandidatePlacementResult: Equatable {
-    var topLeft: NSPoint
-    var side: CandidatePlacementSide
-}
+/// The screens that the panel can appear on. Tests pass fixed ones instead of `current`.
+internal struct CandidateScreens {
+    let all: [CandidateScreenGeometry]
+    private let resolveMain: () -> CandidateScreenGeometry?
+    var main: CandidateScreenGeometry? { resolveMain() }
 
-internal struct CandidatePlacementContext {
-    var anchorRect: NSRect
-    var usesVerticalText: Bool
-    var compositionRect: NSRect?
-    var compositionLeadingX: CGFloat?
-    var compositionTrailingXProvider: (() -> CGFloat)?
-}
+    init(
+        all: [CandidateScreenGeometry],
+        main: @autoclosure @escaping () -> CandidateScreenGeometry?
+    ) {
+        self.all = all
+        resolveMain = main
+    }
 
-internal enum CandidatePlacementEngine {
-    static let anchorGap: CGFloat = 5
+    @MainActor static var current: CandidateScreens {
+        func geometry(_ screen: NSScreen) -> CandidateScreenGeometry {
+            CandidateScreenGeometry(frame: screen.frame, visibleFrame: screen.visibleFrame)
+        }
+        return CandidateScreens(
+            all: NSScreen.screens.map(geometry),
+            main: (NSScreen.main ?? NSScreen.screens.first).map(geometry))
+    }
 
-    static func screen(
-        for anchorRect: NSRect,
-        screens: [CandidateScreenGeometry],
-        fallback: CandidateScreenGeometry?
-    ) -> CandidateScreenGeometry {
+    func screen(containing anchorRect: NSRect) -> CandidateScreenGeometry? {
+        all.first { $0.frame.contains(anchorRect.origin) } ?? screen(showingMostOf: anchorRect)
+    }
+
+    func screen(showingMostOf rect: NSRect) -> CandidateScreenGeometry? {
         var intersecting: CandidateScreenGeometry?
         var largestArea: CGFloat = 0
-        for screen in screens {
-            if screen.frame.contains(anchorRect.origin) { return screen }
-            let area = intersectionArea(screen.frame, anchorRect)
+        for screen in all {
+            let area = intersectionArea(screen.frame, rect)
             if area > largestArea {
                 largestArea = area
                 intersecting = screen
             }
         }
-        return intersecting ?? fallback
-            ?? CandidateScreenGeometry(frame: .zero, visibleFrame: .zero)
+        return intersecting ?? main
     }
 
-    static func place(
-        windowSize: NSSize,
-        requiredSize: NSSize? = nil,
-        anchorRect: NSRect,
-        screen: CandidateScreenGeometry,
-        usesVerticalText: Bool = false,
-        compositionRect: NSRect? = nil,
-        compositionLeadingX: CGFloat,
-        compositionTrailingX: () -> CGFloat
-    ) -> CandidatePlacementResult {
-        let bounds = screen.visibleFrame
+    private func intersectionArea(_ lhs: NSRect, _ rhs: NSRect) -> CGFloat {
+        let intersection = lhs.intersection(rhs)
+        return intersection.width * intersection.height
+    }
+}
+
+/// Decides where the panel goes: beside its anchor, or where it was last put by hand.
+@MainActor
+internal struct CandidatePlacement {
+    struct Result: Equatable {
+        var frame: NSRect
+        /// Nil without an anchor.
+        var side: CandidatePlacementSide?
+    }
+
+    static let anchorGap: CGFloat = 5
+
+    /// Nil while the panel stays where it was put by hand.
+    var anchor: CandidateAnchor?
+    var screens: () -> CandidateScreens = { .current }
+
+    func availableSize(forPanelAt frame: NSRect) -> NSSize {
+        let screens = screens()
+        let screen =
+            if let anchor { screens.screen(containing: anchor.rect) } else {
+                screens.screen(showingMostOf: frame)
+            }
+        guard let size = screen?.visibleFrame.size else {
+            return CandidatePanelState.Environment.unbounded.availableSize
+        }
+        return NSSize(width: max(1, size.width), height: max(1, size.height))
+    }
+
+    /// The frame for a window size, fitted to the screen. `reservedSize` is the largest size
+    /// that the side must have room for, and is only evaluated when there is a side to choose.
+    /// `currentFrame` is where the panel is now.
+    func place(
+        _ windowSize: NSSize, reserving reservedSize: @autoclosure () -> NSSize,
+        from currentFrame: NSRect
+    ) -> Result {
+        let screens = screens()
+        guard let anchor else {
+            // Manual placement replaces the text anchor, but resizing still respects screen bounds.
+            let topLeft = NSPoint(x: currentFrame.minX, y: currentFrame.maxY)
+            let bounds = screens.screen(showingMostOf: currentFrame)?.visibleFrame ?? .zero
+            return Result(frame: fittedFrame(topLeft, size: windowSize, bounds: bounds))
+        }
+        let anchorRect = anchor.rect
+        let bounds = screens.screen(containing: anchorRect)?.visibleFrame ?? .zero
+        let reservedSize = reservedSize()
         let requiredSize = NSSize(
-            width: max(windowSize.width, requiredSize?.width ?? windowSize.width),
-            height: max(windowSize.height, requiredSize?.height ?? windowSize.height))
-        let textRect = usesVerticalText ? compositionRect ?? anchorRect : anchorRect
+            width: max(windowSize.width, reservedSize.width),
+            height: max(windowSize.height, reservedSize.height))
+        let usesVerticalText = anchor.usesVerticalText
+        let textRect = usesVerticalText ? anchor.compositionRect ?? anchorRect : anchorRect
         let sides: [CandidatePlacementSide] =
             usesVerticalText ? [.left, .right, .below, .above] : [.below, .above, .left, .right]
         let sideTop = anchorRect.maxY
+        let gap = Self.anchorGap
         var placement: (CandidatePlacementSide, NSPoint) = (.below, anchorRect.origin)
         for side in sides {
             let point: NSPoint
             let fits: Bool
             switch side {
             case .below:
-                point = NSPoint(x: anchorRect.minX, y: textRect.minY - anchorGap)
+                point = NSPoint(x: anchorRect.minX, y: textRect.minY - gap)
                 fits = point.y - requiredSize.height >= bounds.minY
             case .above:
-                point = NSPoint(
-                    x: anchorRect.minX, y: textRect.maxY + anchorGap + windowSize.height)
-                fits = textRect.maxY + anchorGap + requiredSize.height <= bounds.maxY
+                point = NSPoint(x: anchorRect.minX, y: textRect.maxY + gap + windowSize.height)
+                fits = textRect.maxY + gap + requiredSize.height <= bounds.maxY
             case .left:
-                let leadingX = usesVerticalText ? textRect.minX : compositionLeadingX
-                point = NSPoint(x: leadingX - anchorGap - windowSize.width, y: sideTop)
-                fits = leadingX - anchorGap - requiredSize.width >= bounds.minX
+                let leadingX =
+                    usesVerticalText
+                    ? textRect.minX : anchor.compositionLeadingX ?? anchorRect.minX
+                point = NSPoint(x: leadingX - gap - windowSize.width, y: sideTop)
+                fits = leadingX - gap - requiredSize.width >= bounds.minX
             case .right:
                 // Resolve the host's trailing edge only when right-side placement is necessary.
-                let trailingX = usesVerticalText ? textRect.maxX : compositionTrailingX()
-                point = NSPoint(x: trailingX + anchorGap, y: sideTop)
+                let trailingX =
+                    usesVerticalText
+                    ? textRect.maxX : anchor.compositionTrailingX?() ?? anchorRect.maxX
+                point = NSPoint(x: trailingX + gap, y: sideTop)
                 fits = point.x + requiredSize.width <= bounds.maxX
             }
             placement = (side, point)
             if fits { break }
         }
-        let fitted = fittedTopLeft(placement.1, windowSize: windowSize, bounds: bounds)
-        return CandidatePlacementResult(topLeft: fitted, side: placement.0)
+        return Result(
+            frame: fittedFrame(placement.1, size: windowSize, bounds: bounds), side: placement.0)
     }
 
-    static func fittedTopLeft(_ point: NSPoint, windowSize: NSSize, bounds: NSRect) -> NSPoint {
-        NSPoint(
-            x: max(bounds.minX, min(point.x, bounds.maxX - windowSize.width)),
-            y: min(bounds.maxY, max(point.y, bounds.minY + windowSize.height))
-        )
-    }
-
-    private static func intersectionArea(_ lhs: NSRect, _ rhs: NSRect) -> CGFloat {
-        let intersection = lhs.intersection(rhs)
-        return intersection.width * intersection.height
+    private func fittedFrame(_ topLeft: NSPoint, size: NSSize, bounds: NSRect) -> NSRect {
+        let x = max(bounds.minX, min(topLeft.x, bounds.maxX - size.width))
+        let y = min(bounds.maxY, max(topLeft.y, bounds.minY + size.height))
+        return NSRect(x: x, y: y - size.height, width: size.width, height: size.height)
     }
 }
 

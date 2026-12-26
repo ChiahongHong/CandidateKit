@@ -15,14 +15,13 @@ final class CandidateAccessibilityTests: XCTestCase {
             configuration.orientation = orientation
             configuration.allowsExpansion = false
             configuration.animationDuration = 0
-            let controller = CandidateController(configuration: configuration)
-            controller.replaceCandidates(uniformCandidates(30), initialSelectedIndex: 0)
-            controller.visible = true
-            defer { controller.visible = false }
+            let controller = CandidateController.showing(
+                uniformCandidates(30), configuration: configuration)
+            defer { controller.hide() }
             let item = controller.accessibilityItems[20]
             item.setAccessibilityFocused(true)
 
-            XCTAssertEqual(controller.selectionIndex, 20)
+            XCTAssertEqual(controller.state.selection, 20)
             XCTAssertTrue(controller.accessibilityItems[20] === item)
             XCTAssertTrue(item.isAccessibilitySelected())
             XCTAssertTrue(
@@ -30,7 +29,7 @@ final class CandidateAccessibilityTests: XCTestCase {
                     as? CandidateAccessibilityItem) === item)
             XCTAssertTrue(
                 controller.scrollView.documentVisibleRect.intersects(
-                    try XCTUnwrap(controller.currentLayout.item(for: 20)).frame))
+                    try XCTUnwrap(controller.state.layout.item(for: 20)).frame))
 
             let view = try XCTUnwrap(controller.renderer[20])
             let window = try XCTUnwrap(controller.window)
@@ -42,9 +41,9 @@ final class CandidateAccessibilityTests: XCTestCase {
             XCTAssertTrue(item.accessibilityPerformPress())
             XCTAssertEqual(confirmed, 20)
 
-            controller.replaceCandidates([Candidate(displayString: "新")], initialSelectedIndex: 0)
+            controller.presentAgain { $0.candidates = [Candidate(displayString: "新")] }
             XCTAssertFalse(item.accessibilityPerformPress())
-            controller.visible = false
+            controller.hide()
             XCTAssertTrue(controller.canvasView.accessibilityVisibleChildren()?.isEmpty == true)
             XCTAssertFalse(controller.accessibilityItems[0].accessibilityPerformPress())
         }
@@ -55,10 +54,9 @@ final class CandidateAccessibilityTests: XCTestCase {
         configuration.orientation = .vertical
         configuration.allowsExpansion = false
         configuration.animationDuration = 0
-        let controller = CandidateController(configuration: configuration)
-        controller.replaceCandidates(uniformCandidates(100), initialSelectedIndex: 0)
-        controller.visible = true
-        defer { controller.visible = false }
+        let controller = CandidateController.showing(
+            uniformCandidates(100), configuration: configuration)
+        defer { controller.hide() }
 
         let actions = try XCTUnwrap(controller.canvasView.accessibilityCustomActions())
         XCTAssertEqual(
@@ -71,47 +69,50 @@ final class CandidateAccessibilityTests: XCTestCase {
             try XCTUnwrap(controller.canvasView.accessibilityVisibleChildren()).count, 100)
 
         XCTAssertTrue(actions[1].handler?() == true)
-        XCTAssertEqual(controller.selectionIndex, 9)
+        XCTAssertEqual(controller.state.selection, 9)
         XCTAssertTrue(actions[0].handler?() == true)
-        XCTAssertEqual(controller.selectionIndex, 0)
-        XCTAssertFalse(controller.isExpanded)
+        XCTAssertEqual(controller.state.selection, 0)
+        XCTAssertFalse(controller.state.isExpanded)
     }
 
     func testActionHintUsesDetailWithoutReplacingAccessibilityReading() throws {
         let delegate = SpokenCandidateDelegate()
-        delegate.detail = "⇧ ⏎"
-        let controller = CandidateController()
-        controller.keyLabels = []
+        let controller = CandidateController.showing(
+            [Candidate(displayString: "中", detail: "⇧ ⏎", accessibilityReading: "ㄓㄨㄥ")],
+            configuration: CandidateConfiguration(
+                keys: CandidateSelectionKeys("123456789", display: .hidden)))
         controller.delegate = delegate
-        controller.reloadData()
-        controller.visible = true
-        defer { controller.visible = false }
-        XCTAssertEqual(controller.renderer[0]?.detailText, "⇧ ⏎")
+        defer { controller.hide() }
+        XCTAssertEqual(controller.renderer[0]?.content.detail, "⇧ ⏎")
         XCTAssertEqual(controller.accessibilityItems[0].accessibilityLabel(), "中間的中")
         XCTAssertEqual(controller.accessibilityItems[0].accessibilityHelp(), "中")
+    }
+
+    func testHelpNamesOnlyTheKeysThatSelectEachCandidate() {
+        for expandable in [false, true] {
+            let controller = CandidateController.showing(
+                uniformCandidates(30),
+                configuration: CandidateConfiguration(
+                    orientation: .vertical, allowsExpansion: expandable, animationDuration: 0))
+            defer { controller.hide() }
+            func labeled() -> [Int] {
+                controller.accessibilityItems.indices.filter {
+                    controller.accessibilityItems[$0].accessibilityHelp() != "天"
+                }
+            }
+            XCTAssertEqual(labeled(), Array(0..<9))
+            // An expanded panel numbers the selected column; a paged list numbers its viewport.
+            controller.selectedCandidateIndex = 10
+            XCTAssertEqual(labeled(), Array(9..<18))
+            XCTAssertEqual(controller.accessibilityItems[10].accessibilityHelp(), "2. 天")
+            XCTAssertEqual(controller.candidateIndexAtKeyLabelIndex(1), 10)
+        }
     }
 }
 
 @MainActor
 private final class SpokenCandidateDelegate: NSObject, CandidateControllerDelegate {
     var explanationRequests = 0
-    var detail: String?
-    func candidateCountForController(_ controller: CandidateController) -> UInt { 1 }
-    func candidateController(_ controller: CandidateController, candidateAtIndex index: UInt)
-        -> String
-    {
-        "中"
-    }
-    func candidateController(_ controller: CandidateController, detailAtIndex index: UInt)
-        -> String?
-    {
-        detail
-    }
-    func candidateController(
-        _ controller: CandidateController, accessibilityReadingAtIndex index: UInt
-    ) -> String? {
-        "ㄓㄨㄥ"
-    }
     func candidateController(
         _ controller: CandidateController, requestExplanationFor candidate: String, reading: String
     ) -> String? {

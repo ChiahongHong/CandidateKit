@@ -25,59 +25,37 @@ import AppKit
 
 @MainActor
 internal final class CandidateRenderer {
-    // What a view captures when it is created. A change to any of these needs a new view;
-    // the frame, index label, selection, and colors are updated in place.
-    private struct ItemInputs: Equatable {
-        var identity: ObjectIdentifier
-        var fonts: [NSFont]
-        var keyLabelsAsDetails: Bool
-        var reservesIndexSlot: Bool
-        var showsDetail: Bool
-        var alignedCandidateWidth: CGFloat?
-    }
-    private struct ItemBinding {
-        var view: CandidateItemView
-        var inputs: ItemInputs
-    }
-    private var bindings: [Int: ItemBinding] = [:]
-    var itemViews: some Sequence<CandidateItemView> { bindings.values.lazy.map(\.view) }
-    subscript(index: Int) -> CandidateItemView? { bindings[index]?.view }
+    private var views: [Int: CandidateItemView] = [:]
+    var itemViews: some Sequence<CandidateItemView> { views.values }
+    subscript(index: Int) -> CandidateItemView? { views[index] }
 
     // Reconciles the persistent canvas views with a layout: reuses matching candidate
-    // views, replaces changed ones, removes absent ones, and updates decorations.
+    // views, replaces the content of changed ones, removes absent ones, and updates decorations.
     // Here "synchronize" means matching views to layout data; it does
     // not finish an animation.
     func synchronize(
-        layout: CandidatePanelLayout, candidates: [Candidate], metrics: CandidateMetrics,
-        reservesIndexSlot: Bool,
-        selection: Int, colors: CandidateSelectionColors, canvas: CandidateCanvasView,
-        makeItem: (CandidateLayoutItem) -> CandidateItemView
+        layout: CandidatePanelLayout, selection: Int, colors: CandidateSelectionColors,
+        canvas: CandidateCanvasView,
+        content: (CandidateLayoutItem) -> CandidateItemContent,
+        makeItem: (Int, CandidateItemContent) -> CandidateItemView
     ) {
         canvas.frame = NSRect(origin: .zero, size: layout.documentSize)
-        let fonts = [metrics.candidateFont, metrics.indexFont, metrics.detailFont]
         let surviving = Set(layout.items.map(\.candidateIndex))
-        for index in Array(bindings.keys) where !surviving.contains(index) {
-            bindings.removeValue(forKey: index)?.view.removeFromSuperview()
+        for index in Array(views.keys) where !surviving.contains(index) {
+            views.removeValue(forKey: index)?.removeFromSuperview()
         }
         for item in layout.items {
-            let inputs = ItemInputs(
-                identity: ObjectIdentifier(candidates[item.candidateIndex]), fonts: fonts,
-                keyLabelsAsDetails: metrics.keyLabelDetailWidth != nil,
-                reservesIndexSlot: reservesIndexSlot, showsDetail: item.showsDetail,
-                alignedCandidateWidth: item.alignedCandidateWidth)
-            let old = bindings[item.candidateIndex]
+            let content = content(item)
             let view: CandidateItemView
-            if let old, old.inputs == inputs {
-                view = old.view
+            if let old = views[item.candidateIndex] {
+                view = old
+                view.content = content
             } else {
-                old?.view.removeFromSuperview()
-                view = makeItem(item)
+                view = makeItem(item.candidateIndex, content)
                 canvas.addSubview(view)
-                bindings[item.candidateIndex] = ItemBinding(view: view, inputs: inputs)
+                views[item.candidateIndex] = view
             }
             view.frame = item.frame
-            view.indexText = item.indexText
-            view.showsIndexText = item.showsIndexText
             view.selected = item.candidateIndex == selection
             view.selectionColors = colors
         }

@@ -56,11 +56,12 @@ internal final class CandidateAccessibilityItem: NSAccessibilityElement {
     }
 
     private var isCurrent: Bool {
-        guard let controller, controller.visible, controller.candidates.indices.contains(index)
+        guard let controller, controller.visible,
+            controller.state.candidates.indices.contains(index)
         else {
             return false
         }
-        return controller.candidates[index] === candidate
+        return controller.state.candidates[index] === candidate
     }
 
     override func isAccessibilityElement() -> Bool { accessibilityUI(self) { $0.isCurrent } }
@@ -78,7 +79,7 @@ internal final class CandidateAccessibilityItem: NSAccessibilityElement {
         accessibilityUI(self) { $0.controller?.accessibilityNavigationActions }
     }
     override func isAccessibilitySelected() -> Bool {
-        accessibilityUI(self) { $0.isCurrent && $0.controller?.selectionIndex == $0.index }
+        accessibilityUI(self) { $0.isCurrent && $0.controller?.state.selection == $0.index }
     }
     override func isAccessibilityFocused() -> Bool { isAccessibilitySelected() }
 
@@ -87,7 +88,7 @@ internal final class CandidateAccessibilityItem: NSAccessibilityElement {
     override func accessibilityHelp() -> String? {
         accessibilityUI(self) { element in
             guard let controller = element.controller else { return nil }
-            let label = controller.renderer[element.index]?.indexText ?? ""
+            let label = controller.state.numbering.label(for: element.index) ?? ""
             return [label, element.candidate.displayString]
                 .filter { !$0.isEmpty }.joined(separator: ". ")
         }
@@ -145,14 +146,14 @@ extension CandidateController {
     }
 
     internal func resetAccessibilityItems() {
-        accessibilityItems = candidates.enumerated().map {
+        accessibilityItems = state.candidates.enumerated().map {
             CandidateAccessibilityItem(controller: self, index: $0.offset, candidate: $0.element)
         }
     }
 
     internal var accessibilityChildren: [CandidateAccessibilityItem] {
         guard visible else { return [] }
-        return currentLayout.items.compactMap { item in
+        return state.layout.items.compactMap { item in
             accessibilityItems.indices.contains(item.candidateIndex)
                 ? accessibilityItems[item.candidateIndex] : nil
         }
@@ -161,14 +162,15 @@ extension CandidateController {
     internal func notifyAccessibilitySelection() {
         guard visible else { return }
         NSAccessibility.post(element: canvasView, notification: .selectedChildrenChanged)
-        if accessibilityItems.indices.contains(selectionIndex) {
+        if accessibilityItems.indices.contains(state.selection) {
             NSAccessibility.post(
-                element: accessibilityItems[selectionIndex], notification: .focusedUIElementChanged)
+                element: accessibilityItems[state.selection], notification: .focusedUIElementChanged
+            )
         }
     }
 
-    internal func notifyAccessibilityPresentation(wasVisible: Bool) {
-        guard !wasVisible, visible, let window else { return }
+    internal func notifyAccessibilityPresentation() {
+        guard visible, let window else { return }
         NSAccessibility.post(element: window, notification: .created)
         NSAccessibility.post(element: window, notification: .focusedWindowChanged)
         notifyAccessibilitySelection()

@@ -8,23 +8,25 @@ final class VerticalExpansionTests: XCTestCase {
     func testWideLaterColumnIsFullyVisibleAndScrollingIsStable() throws {
         for style: NSScroller.Style in [.overlay, .legacy] {
             for length in [40, 300] {
-                let controller = makeController(count: 54, selected: 0)
-                defer { controller.visible = false }
-                controller.handlePreferredScrollerStyleChange(to: style)
-                controller.replaceCandidates(
+                let controller = CandidateController.showing(
                     (0..<54).map {
                         Candidate(
                             displayString: String(repeating: "字", count: $0 < 45 ? 2 : length))
-                    }, initialSelectedIndex: 0)
+                    },
+                    configuration: CandidateConfiguration(
+                        orientation: .vertical, animationDuration: 0),
+                    scrollerStyle: style)
+                defer { controller.hide() }
                 XCTAssertTrue(controller.navigate(.right))
-                let initialWidth = controller.currentLayout.windowSize.width
+                let initialWidth = controller.state.layout.windowSize.width
                 controller.selectedCandidateIndex = 45
 
-                let item = try XCTUnwrap(controller.currentLayout.item(for: 45))
+                let item = try XCTUnwrap(controller.state.layout.item(for: 45))
                 let viewport = controller.scrollView.documentVisibleRect
-                XCTAssertGreaterThan(controller.currentLayout.windowSize.width, initialWidth)
+                XCTAssertGreaterThan(controller.state.layout.windowSize.width, initialWidth)
                 XCTAssertLessThanOrEqual(
-                    controller.currentLayout.windowSize.width, controller.layoutAvailableWidth)
+                    controller.state.layout.windowSize.width,
+                    controller.state.environment.availableSize.width)
                 XCTAssertTrue(viewport.contains(item.frame))
                 XCTAssertEqual(controller.renderer[45]?.frame, item.frame)
                 XCTAssertEqual(controller.candidateIndexAtKeyLabelIndex(0), 45)
@@ -36,102 +38,97 @@ final class VerticalExpansionTests: XCTestCase {
 
     func testRightExpandsBeforeMoving() throws {
         let controller = makeController(count: 30, selected: 2)
-        defer { controller.visible = false }
+        defer { controller.hide() }
         var selections: [Int] = []
         controller.onSelectionChange = { index, _ in selections.append(index) }
-        let firstFrame = controller.currentLayout.item(for: 2)?.frame
+        let firstFrame = controller.state.layout.item(for: 2)?.frame
 
         XCTAssertTrue(controller.navigate(.right))
-        XCTAssertTrue(controller.isExpanded)
-        XCTAssertEqual(controller.selectionIndex, 2)
-        XCTAssertEqual(controller.currentLayout.item(for: 2)?.frame, firstFrame)
+        XCTAssertTrue(controller.state.isExpanded)
+        XCTAssertEqual(controller.state.selection, 2)
+        XCTAssertEqual(controller.state.layout.item(for: 2)?.frame, firstFrame)
         XCTAssertTrue(selections.isEmpty)
 
         XCTAssertTrue(controller.navigate(.right))
-        XCTAssertEqual(controller.selectionIndex, 11)
+        XCTAssertEqual(controller.state.selection, 11)
         XCTAssertEqual(selections, [11])
-        XCTAssertEqual(Set(controller.currentLayout.items.map(\.frame.minX)).count, 4)
-        XCTAssertEqual(controller.relativeCandidateIndex(at: 0), 9)
-        XCTAssertEqual(controller.relativeCandidateIndex(at: 8), 17)
+        XCTAssertEqual(Set(controller.state.layout.items.map(\.frame.minX)).count, 4)
+        XCTAssertEqual(controller.candidateIndexAtKeyLabelIndex(0), 9)
+        XCTAssertEqual(controller.candidateIndexAtKeyLabelIndex(8), 17)
         XCTAssertEqual(
-            controller.currentLayout.items.filter(\.showsIndexText).map(\.candidateIndex),
+            controller.renderer.itemViews.filter { $0.content.index != nil }
+                .map(\.candidateIndex).sorted(),
             Array(9..<18))
     }
 
     func testColumnNavigationClampsShortFinalColumnAndCollapsesFromFirst() {
         let controller = makeController(count: 20, selected: 7)
-        defer { controller.visible = false }
+        defer { controller.hide() }
         XCTAssertTrue(controller.navigate(.right))
         XCTAssertTrue(controller.navigate(.right))
-        XCTAssertEqual(controller.selectionIndex, 16)
+        XCTAssertEqual(controller.state.selection, 16)
         XCTAssertTrue(controller.navigate(.right))
-        XCTAssertEqual(controller.selectionIndex, 19)
+        XCTAssertEqual(controller.state.selection, 19)
         XCTAssertFalse(controller.navigate(.right))
         XCTAssertTrue(controller.navigate(.left))
-        XCTAssertEqual(controller.selectionIndex, 10)
+        XCTAssertEqual(controller.state.selection, 10)
         XCTAssertTrue(controller.navigate(.left))
-        XCTAssertEqual(controller.selectionIndex, 1)
+        XCTAssertEqual(controller.state.selection, 1)
         XCTAssertTrue(controller.navigate(.left))
-        XCTAssertFalse(controller.isExpanded)
-        XCTAssertEqual(controller.selectionIndex, 1)
-        XCTAssertEqual(controller.currentLayout.items.count, 9)
+        XCTAssertFalse(controller.state.isExpanded)
+        XCTAssertEqual(controller.state.selection, 1)
+        XCTAssertEqual(controller.state.layout.items.count, 9)
     }
 
     func testDownAcrossFirstColumnExpandsAndHomeEndStayInColumn() {
         let controller = makeController(count: 20, selected: 8)
-        defer { controller.visible = false }
+        defer { controller.hide() }
         XCTAssertTrue(controller.navigate(.down))
-        XCTAssertTrue(controller.isExpanded)
-        XCTAssertEqual(controller.selectionIndex, 9)
+        XCTAssertTrue(controller.state.isExpanded)
+        XCTAssertEqual(controller.state.selection, 9)
         XCTAssertTrue(controller.navigate(.end))
-        XCTAssertEqual(controller.selectionIndex, 17)
+        XCTAssertEqual(controller.state.selection, 17)
         XCTAssertTrue(controller.navigate(.home))
-        XCTAssertEqual(controller.selectionIndex, 9)
+        XCTAssertEqual(controller.state.selection, 9)
         XCTAssertTrue(controller.navigate(.up))
-        XCTAssertEqual(controller.selectionIndex, 8)
+        XCTAssertEqual(controller.state.selection, 8)
     }
 
     func testHorizontalOverflowStopsAtFinalColumnWithoutTrailingGap() throws {
         for style in [NSScroller.Style.legacy, .overlay] {
             let controller = makeController(count: 80, selected: 0)
-            defer { controller.visible = false }
+            defer { controller.hide() }
             controller.handlePreferredScrollerStyleChange(to: style)
             XCTAssertTrue(controller.navigate(.right))
             XCTAssertTrue(controller.scrollView.hasHorizontalScroller)
             XCTAssertFalse(controller.scrollView.hasVerticalScroller)
             controller.selectedCandidateIndex = 72
-            let lastColumn = try XCTUnwrap(controller.currentLayout.item(for: 72))
+            let lastColumn = try XCTUnwrap(controller.state.layout.item(for: 72))
             XCTAssertEqual(
                 controller.scrollView.contentView.bounds.maxX, lastColumn.frame.maxX, accuracy: 1)
-            XCTAssertEqual(controller.currentLayout.documentSize.width, lastColumn.frame.maxX)
+            XCTAssertEqual(controller.state.layout.documentSize.width, lastColumn.frame.maxX)
             XCTAssertLessThanOrEqual(
                 lastColumn.frame.maxY, controller.scrollView.contentView.bounds.maxY)
             XCTAssertTrue(controller.navigate(.left))
-            XCTAssertEqual(controller.selectionIndex, 63)
+            XCTAssertEqual(controller.state.selection, 63)
         }
     }
 
     func testPageNavigationPreservesRowAndReturnsToFirstColumn() {
         let controller = makeController(count: 100, selected: 2)
-        defer { controller.visible = false }
+        defer { controller.hide() }
         XCTAssertTrue(controller.navigate(.right))
         XCTAssertTrue(controller.navigate(.pageDown))
-        XCTAssertEqual(controller.selectionIndex, 11)
+        XCTAssertEqual(controller.state.selection, 11)
         XCTAssertTrue(controller.navigate(.pageUp))
-        XCTAssertEqual(controller.selectionIndex, 2)
+        XCTAssertEqual(controller.state.selection, 2)
         XCTAssertTrue(controller.navigate(.pageUp))
-        XCTAssertFalse(controller.isExpanded)
+        XCTAssertFalse(controller.state.isExpanded)
     }
 
-    private func makeController(count: Int, selected: Int) -> VerticalCandidateController {
-        let controller = VerticalCandidateController()
-        var configuration = controller.configuration
-        configuration.animationDuration = 0
-        controller.apply(configuration: configuration)
-        controller.replaceCandidates(
-            (0..<count).map { Candidate(displayString: "字\($0)") }, initialSelectedIndex: selected)
-        controller.centerOnMainScreen()
-        controller.visible = true
-        return controller
+    private func makeController(count: Int, selected: Int) -> CandidateController {
+        .showing(
+            (0..<count).map { Candidate(displayString: "字\($0)") }, selecting: selected,
+            configuration: CandidateConfiguration(orientation: .vertical, animationDuration: 0))
     }
 }
