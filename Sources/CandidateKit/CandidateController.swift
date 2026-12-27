@@ -250,7 +250,6 @@ public class CandidateController: NSWindowController {
 
     internal func refreshTheme() {
         candidatePanel.appearance = presentation.clientAppearance
-        backdropView.synchronizeAppearance(presentation.clientAppearance)
         refreshContentTheme()
         candidatePanel.contentView?.needsDisplay = true
         backdropView.needsDisplay = true
@@ -261,7 +260,7 @@ public class CandidateController: NSWindowController {
     }
 
     internal func refreshContentTheme() {
-        // Content inherits the glass appearance, which can differ from the client's scheme.
+        // Content follows the window's appearance, which is the system's when clientAppearance is nil.
         resolvedSelectionColors = CandidateThemeResolver.resolvedSelectionColors(
             appearance: canvasView.effectiveAppearance,
             clientBundleIdentifier: presentation.clientBundleIdentifier,

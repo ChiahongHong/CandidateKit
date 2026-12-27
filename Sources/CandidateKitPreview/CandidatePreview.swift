@@ -202,7 +202,7 @@ final class PreviewAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
     private var previewScreen: NSScreen? { controller.window?.screen ?? NSScreen.main }
 
     private func updateClientTheme() {
-        presentation.clientAppearance = previewAppearance ?? NSApp.effectiveAppearance
+        presentation.clientAppearance = previewAppearance
         presentation.clientBundleIdentifier = Bundle.main.bundleIdentifier
     }
 

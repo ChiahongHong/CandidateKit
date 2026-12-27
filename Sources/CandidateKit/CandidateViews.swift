@@ -116,43 +116,29 @@ internal final class CandidatePanel: NSPanel {
 internal final class CandidateBackdropView: NSView {
     @Invalidating(.layout) var cornerRadius = CandidateStyle.Decoration.defaultCornerRadius
 
-    private let effectView: NSView
     private let contentView: NSView
-    private let glassContentContainer: NSView?
-    private let appearanceCorrectionView: NSVisualEffectView?
     private let maskLayer = CAShapeLayer()
 
     init(contentView: NSView) {
         self.contentView = contentView
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.mask = maskLayer
+
         if #available(macOS 26.0, *), let glassView = Self.makeStableGlassView() {
-            let container = NSView()
-            let correctionView = NSVisualEffectView()
-            correctionView.material = .hudWindow
-            correctionView.blendingMode = .behindWindow
-            correctionView.state = .active
-            correctionView.isHidden = true
-            container.addSubview(correctionView)
-            container.addSubview(contentView)
-            glassView.contentView = container
-            effectView = glassView
-            glassContentContainer = container
-            appearanceCorrectionView = correctionView
+            glassView.contentView = contentView
+            addSubview(glassView)
         } else {
             let visualEffectView = NSVisualEffectView()
             visualEffectView.material = .hudWindow
             visualEffectView.blendingMode = .behindWindow
             visualEffectView.state = .active
-            visualEffectView.addSubview(contentView)
-            effectView = visualEffectView
-            glassContentContainer = nil
-            appearanceCorrectionView = nil
+            addSubview(visualEffectView)
+            // NSVisualEffectView makes its descendants vibrant, which shifts the separator
+            // and text colors, so the content goes on top of it instead of inside it.
+            addSubview(contentView)
         }
-
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.masksToBounds = true
-        layer?.mask = maskLayer
-        addSubview(effectView)
     }
 
     required init?(coder: NSCoder) {
@@ -169,70 +155,15 @@ internal final class CandidateBackdropView: NSView {
         else { return nil }
         glass.setValue(1, forKey: "_adaptiveAppearance")
         glass.style = .regular
+        glass.cornerRadius = 0
         return glass
-    }
-
-    var effectAppearanceName: NSAppearance.Name {
-        effectView.effectiveAppearance.name
-    }
-
-    var isAppearanceCorrectionActive: Bool {
-        appearanceCorrectionView?.isHidden == false
-    }
-
-    var appearanceCorrectionName: NSAppearance.Name? {
-        appearanceCorrectionView?.effectiveAppearance.name
-    }
-
-    func synchronizeAppearance(_ appearance: NSAppearance?) {
-        self.appearance = appearance
-        effectView.appearance = appearance
-        if #available(macOS 26.0, *), let glassView = effectView as? NSGlassEffectView {
-            // Let glass propagate its adaptive appearance to the content hierarchy.
-            // Adaptation is disabled at construction, so the inherited scheme stays stable.
-            glassView.tintColor = nil
-            appearanceCorrectionView?.appearance = appearance
-            appearanceCorrectionView?.isHidden = !Self.requiresAppearanceCorrection(
-                clientAppearance: appearance,
-                systemAppearance: NSApplication.shared.effectiveAppearance
-            )
-        }
-        effectView.needsDisplay = true
-        needsDisplay = true
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
     }
 
     override func layout() {
         super.layout()
-        effectView.frame = bounds
-        if #available(macOS 26.0, *), let glassView = effectView as? NSGlassEffectView {
-            glassView.cornerRadius = 0
-            glassView.contentView?.frame = glassView.bounds
-            glassContentContainer?.frame = glassView.bounds
-            appearanceCorrectionView?.frame = glassView.bounds
-            contentView.frame = glassView.bounds
-        } else {
-            contentView.frame = effectView.bounds
-        }
+        for subview in subviews { subview.frame = bounds }
+        contentView.frame = bounds
         updateMask()
-    }
-
-    static func requiresAppearanceCorrection(
-        clientAppearance: NSAppearance?,
-        systemAppearance: NSAppearance
-    ) -> Bool {
-        guard let clientAppearance else {
-            return false
-        }
-        return isDark(clientAppearance) != isDark(systemAppearance)
-    }
-
-    private static func isDark(_ appearance: NSAppearance) -> Bool {
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
     private func updateMask() {

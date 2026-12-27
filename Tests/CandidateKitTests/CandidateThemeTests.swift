@@ -59,7 +59,6 @@ final class CandidateThemeTests: XCTestCase {
         }
 
         XCTAssertEqual(controller.window?.appearance?.name, .darkAqua)
-        XCTAssertEqual(controller.backdropView.effectAppearanceName, .darkAqua)
         XCTAssertEqual(controller.scrollView.effectiveAppearance.name, .darkAqua)
         XCTAssertEqual(controller.canvasView.effectiveAppearance.name, .darkAqua)
         XCTAssertEqual(controller.presentation.clientBundleIdentifier, "invalid.bundle.identifier")
@@ -67,37 +66,21 @@ final class CandidateThemeTests: XCTestCase {
         let itemView = try XCTUnwrap(controller.renderer[0])
         XCTAssertEqual(itemView.effectiveAppearance.name, .darkAqua)
         assertSameSelection(itemView.selectionColors, controller.resolvedSelectionColors)
-        let systemIsDark =
-            NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
-            == .darkAqua
-        if #available(macOS 26.0, *) {
-            XCTAssertEqual(controller.backdropView.isAppearanceCorrectionActive, !systemIsDark)
-            if !systemIsDark {
-                XCTAssertEqual(controller.backdropView.appearanceCorrectionName, .darkAqua)
-            }
-        }
 
         controller.presentAgain {
             $0.clientAppearance = NSAppearance(named: .aqua)
             $0.clientBundleIdentifier = nil
         }
         XCTAssertEqual(controller.window?.appearance?.name, .aqua)
-        XCTAssertEqual(controller.backdropView.effectAppearanceName, .aqua)
         XCTAssertEqual(controller.scrollView.effectiveAppearance.name, .aqua)
         XCTAssertEqual(controller.canvasView.effectiveAppearance.name, .aqua)
         XCTAssertEqual(controller.canvasView.spotlightOpacity, 0.5)
         XCTAssertEqual(itemView.effectiveAppearance.name, .aqua)
         assertSameSelection(itemView.selectionColors, controller.resolvedSelectionColors)
 
-        if #available(macOS 26.0, *) {
-            XCTAssertEqual(controller.backdropView.isAppearanceCorrectionActive, systemIsDark)
-            if systemIsDark {
-                XCTAssertEqual(controller.backdropView.appearanceCorrectionName, .aqua)
-            }
-        }
-
         controller.presentAgain { $0.clientAppearance = nil }
-        XCTAssertFalse(controller.backdropView.isAppearanceCorrectionActive)
+        XCTAssertEqual(
+            controller.canvasView.effectiveAppearance.name, NSApp.effectiveAppearance.name)
     }
 
     func testStableGlassThemePropagatesAcrossOrientationsAndReloads() throws {
