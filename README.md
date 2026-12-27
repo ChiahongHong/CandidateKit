@@ -184,6 +184,40 @@ swift test --package-path Packages/CandidateKit --filter CandidateAccessibilityT
 swift test --package-path Packages/CandidateKit --filter CandidatePlacementTests
 ```
 
+### Compare performance
+
+Before calling a change faster, compare it with the version before it. A change
+that speeds up one operation often slows down another, so the comparison always
+covers all of them:
+
+```sh
+Packages/CandidateKit/Benchmarks/compare.py              # HEAD against the working tree
+Packages/CandidateKit/Benchmarks/compare.py main         # another commit against the working tree
+Packages/CandidateKit/Benchmarks/compare.py main feature # two commits
+```
+
+It takes 15 to 25 minutes. Candidate windows flash in the corner of the screen
+the whole time, and heavy work on the same Mac changes the numbers. The commits
+must have `present(_:at:)`, because the benchmark calls it like the input method.
+
+| Scenarios | What they cover |
+| --- | --- |
+| `paused` | Every operation with a pause before it, like typing: open, update, hide, move, change the page, jump to the end, scroll, click, expand, and collapse. Lists have 9, 200, and 469 candidates. |
+| `continuous` | The same operations without pauses, like a held key or a fast scroll. Lists have 9 to 1,000 candidates, near text and at the center of the screen. |
+| `animation` | The first frame, the longest frame, and the work per frame of expanding and collapsing. |
+| `server` | The CPU load on the app and the window server at 60 operations a second. |
+| `memory` | What a panel adds to a new process. |
+
+Times end when the changes are sent to the window server, not when CandidateKit
+returns. `instructions` and `cycles` are the steadiest numbers, because the
+processor runs slower when it has little to do. `scroll-new-row` reaches rows
+that were never drawn, and `scroll-seen-row` returns to rows that were.
+
+The old version runs twice in every round to show how much the numbers change by
+chance. Scenarios that look worse are measured again, and `WORSE` lists the ones
+that are worse both times. The exit status is 1 if there are any. A difference
+under about 5% can go unnoticed.
+
 ## License
 
 CandidateKit is released under the MIT license. The full license text appears
